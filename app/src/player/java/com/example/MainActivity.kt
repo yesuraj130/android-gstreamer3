@@ -2,16 +2,22 @@ package com.example
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.Toast
 import com.example.gstreamer.GStreamerBridge
 
 class MainActivity : Activity() {
@@ -22,65 +28,27 @@ class MainActivity : Activity() {
         private const val ROW_COUNT = 5
     }
 
-    private var currentHolder: SurfaceHolder? = null
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        enableExtendOverNotch()
         GStreamerBridge.initAsync(this)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val density = resources.displayMetrics.density
+        val pad = (6 * density).toInt()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            setPadding(pad, pad, pad, pad)
         }
 
-        val surfaceView = SurfaceView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
-                    currentHolder = holder
-                    GStreamerBridge.setSurface(holder.surface)
-                }
-
-                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                    currentHolder = holder
-                    GStreamerBridge.setSurface(holder.surface)
-                }
-
-                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    if (currentHolder == holder) {
-                        currentHolder = null
-                    }
-                    GStreamerBridge.clearSurface()
-                }
-            })
-        }
-        root.addView(surfaceView)
-
-        val scrollView = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val rowsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
+        val startButtons = arrayOfNulls<Button>(ROW_COUNT)
+        val editTexts = arrayOfNulls<EditText>(ROW_COUNT)
 
         for (index in 0 until ROW_COUNT) {
             val row = LinearLayout(this).apply {
@@ -88,62 +56,174 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
+                    0,
+                    1f
+                ).apply {
+                    topMargin = pad / 2
+                    bottomMargin = pad / 2
+                }
             }
 
+            val editTextId = View.generateViewId()
+            val buttonId = View.generateViewId()
+
             val editText = EditText(this).apply {
-                isSingleLine = true
+                id = editTextId
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                isSingleLine = false
+                setHorizontallyScrolling(false)
+                gravity = Gravity.TOP or Gravity.START
                 hint = "Pipeline ${index + 1}"
                 setText(prefs.getString("$KEY_PREFIX$index", "") ?: "")
+                background = createInputBackground(density)
+                setPadding(pad * 2, pad, pad * 2, pad)
+                isFocusable = true
+                isFocusableInTouchMode = true
                 layoutParams = LinearLayout.LayoutParams(
                     0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
                     1f
-                )
+                ).apply {
+                    marginStart = pad
+                }
             }
 
             val startButton = Button(this).apply {
+                id = buttonId
                 text = "Start"
+                isAllCaps = false
+                typeface = Typeface.DEFAULT_BOLD
+                background = createStartButtonBackground(density)
+                setTextColor(createStartButtonTextColors())
+                setPadding(pad * 3, pad, pad * 3, pad)
+                isFocusable = true
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                    LinearLayout.LayoutParams.MATCH_PARENT
                 )
                 setOnClickListener {
                     val pipeline = editText.text.toString().trim()
                     prefs.edit().putString("$KEY_PREFIX$index", pipeline).apply()
 
-                    if (pipeline.isEmpty()) {
-                        GStreamerBridge.stopPipeline()
-                    } else {
-                        currentHolder?.surface?.let { surf ->
-                            if (surf.isValid) {
-                                GStreamerBridge.setSurface(surf)
-                            }
+                    if (pipeline.isNotEmpty()) {
+                        val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                            putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
                         }
-                        GStreamerBridge.startPipeline(this@MainActivity, pipeline) { err ->
-                            if (err != null) {
-                                runOnUiThread {
-                                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
+                        startActivity(intent)
                     }
                 }
             }
 
+            startButtons[index] = startButton
+            editTexts[index] = editText
+
             row.addView(startButton)
             row.addView(editText)
-            rowsContainer.addView(row)
+            root.addView(row)
         }
 
-        scrollView.addView(rowsContainer)
-        root.addView(scrollView)
+        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows
+        for (i in 0 until ROW_COUNT) {
+            val btn = startButtons[i] ?: continue
+            val edt = editTexts[i] ?: continue
+
+            btn.nextFocusRightId = edt.id
+            edt.nextFocusLeftId = btn.id
+
+            if (i > 0) {
+                btn.nextFocusUpId = startButtons[i - 1]!!.id
+                edt.nextFocusUpId = editTexts[i - 1]!!.id
+            }
+            if (i < ROW_COUNT - 1) {
+                btn.nextFocusDownId = startButtons[i + 1]!!.id
+                edt.nextFocusDownId = editTexts[i + 1]!!.id
+            }
+        }
+
         setContentView(root)
+        startButtons[0]?.requestFocus()
     }
 
-    override fun onDestroy() {
-        GStreamerBridge.stopPipeline()
-        super.onDestroy()
+    @Suppress("DEPRECATION")
+    private fun enableExtendOverNotch() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    private fun createStartButtonBackground(density: Float): StateListDrawable {
+        val radius = 6 * density
+        val strokeFocused = (3 * density).toInt()
+        val strokeNormal = (1 * density).toInt()
+
+        val pressed = GradientDrawable().apply {
+            setColor(Color.parseColor("#FFFF9100"))
+            setStroke(strokeFocused, Color.WHITE)
+            cornerRadius = radius
+        }
+        val focused = GradientDrawable().apply {
+            setColor(Color.parseColor("#FFFFD600"))
+            setStroke(strokeFocused, Color.WHITE)
+            cornerRadius = radius
+        }
+        val normal = GradientDrawable().apply {
+            setColor(Color.parseColor("#FF3A3A3A"))
+            setStroke(strokeNormal, Color.parseColor("#FF777777"))
+            cornerRadius = radius
+        }
+
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun createStartButtonTextColors(): ColorStateList {
+        val states = arrayOf(
+            intArrayOf(android.R.attr.state_pressed),
+            intArrayOf(android.R.attr.state_focused),
+            intArrayOf()
+        )
+        val colors = intArrayOf(
+            Color.BLACK,
+            Color.BLACK,
+            Color.WHITE
+        )
+        return ColorStateList(states, colors)
+    }
+
+    private fun createInputBackground(density: Float): StateListDrawable {
+        val radius = 4 * density
+        val strokeFocused = (2 * density).toInt()
+        val strokeNormal = (1 * density).toInt()
+
+        val focused = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            setStroke(strokeFocused, Color.parseColor("#FF00E5FF"))
+            cornerRadius = radius
+        }
+        val normal = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            setStroke(strokeNormal, Color.parseColor("#FF666666"))
+            cornerRadius = radius
+        }
+
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), normal)
+        }
     }
 }
