@@ -8,8 +8,10 @@
 #include <pthread.h>
 #include <gst/gst.h>
 #include <gst/video/videooverlay.h>
+#ifndef GST_PLAYER_ONLY
 #include <gst/rtsp-server/rtsp-server.h>
 #include <gst/app/gstappsrc.h>
+#endif
 
 #define TAG "GStreamerTutorial"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -19,12 +21,14 @@
 /* Dedicated mutexes to prevent any lock recursion or self-deadlocks */
 static pthread_mutex_t pipeline_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t window_mutex = PTHREAD_MUTEX_INITIALIZER;
+#ifndef GST_PLAYER_ONLY
 static pthread_mutex_t rtsp_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Native RTSP Server instance & state */
 static GstRTSPServer *rtsp_server = NULL;
 static guint rtsp_server_source_id = 0;
 static gboolean rtsp_server_running = FALSE;
+#endif
 
 /* Native window and pipeline references */
 static ANativeWindow *current_native_window = NULL;
@@ -342,7 +346,9 @@ Java_com_example_gstreamer_GStreamerBridge_nativeClearSurface(JNIEnv *env, jobje
     pthread_mutex_unlock(&window_mutex);
 }
 
+#ifndef GST_PLAYER_ONLY
 static GstElement *active_app_src = NULL;
+#endif
 
 /*
  * Tutorial 2 & 3: Stop active pipeline
@@ -350,7 +356,9 @@ static GstElement *active_app_src = NULL;
 JNIEXPORT void JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeStopPipeline(JNIEnv *env, jobject thiz) {
     pthread_mutex_lock(&pipeline_mutex);
+#ifndef GST_PLAYER_ONLY
     active_app_src = NULL;
+#endif
     if (current_pipeline != NULL) {
         LOGI("Stopping pipeline to GST_STATE_NULL...");
         gst_element_set_state(current_pipeline, GST_STATE_NULL);
@@ -434,6 +442,7 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobj
         }
     }
 
+#ifndef GST_PLAYER_ONLY
     /* Check if pipeline contains an appsrc named 'mysource' */
     GstElement *found_src = gst_bin_get_by_name(GST_BIN(current_pipeline), "mysource");
     if (found_src != NULL) {
@@ -442,6 +451,7 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobj
     } else {
         active_app_src = NULL;
     }
+#endif
 
     /* Set pipeline directly to PLAYING state (matches official GStreamer Tutorial 3) */
     GstStateChangeReturn play_ret = gst_element_set_state(current_pipeline, GST_STATE_PLAYING);
@@ -449,7 +459,9 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobj
 
     if (play_ret == GST_STATE_CHANGE_FAILURE) {
         LOGE("Failed to transition pipeline to PLAYING state");
+#ifndef GST_PLAYER_ONLY
         active_app_src = NULL;
+#endif
         gst_element_set_state(current_pipeline, GST_STATE_NULL);
         if (current_bus != NULL) {
             gst_bus_set_sync_handler(current_bus, NULL, NULL, NULL);
@@ -466,6 +478,7 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobj
     return NULL; /* Success */
 }
 
+#ifndef GST_PLAYER_ONLY
 JNIEXPORT void JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativePushAppSrcBuffer(JNIEnv *env, jobject thiz, jbyteArray jdata) {
     if (active_app_src == NULL) return;
@@ -483,6 +496,7 @@ Java_com_example_gstreamer_GStreamerBridge_nativePushAppSrcBuffer(JNIEnv *env, j
 
     (*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
 }
+#endif
 
 /*
  * Returns active pipeline state: 0=NULL, 1=READY, 2=PAUSED, 3=PLAYING
@@ -507,6 +521,7 @@ Java_com_example_gstreamer_GStreamerBridge_nativeGetPipelineState(JNIEnv *env, j
     }
 }
 
+#ifndef GST_PLAYER_ONLY
 static char current_active_encoder_name[128] = "Auto";
 
 static char *get_h264_encoder_pipeline_fragment(const char *pref, char **out_name, gboolean *out_is_hw) {
@@ -800,6 +815,7 @@ Java_com_example_gstreamer_GStreamerBridge_nativeIsRtspServerRunning(JNIEnv *env
     pthread_mutex_unlock(&rtsp_mutex);
     return running;
 }
+#endif
 
 
 

@@ -3,6 +3,9 @@ LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE := tutorial-1
 LOCAL_SRC_FILES := tutorial-1.c
+ifeq ($(APP_MODE),player)
+    LOCAL_CFLAGS += -DGST_PLAYER_ONLY
+endif
 LOCAL_SHARED_LIBRARIES := gstreamer_android
 LOCAL_LDLIBS := -llog -landroid -lGLESv2 -lEGL
 include $(BUILD_SHARED_LIBRARY)
@@ -37,6 +40,29 @@ GSTREAMER_NDK_BUILD_PATH := $(GSTREAMER_ROOT)/share/gst-android/ndk-build
 include $(GSTREAMER_NDK_BUILD_PATH)/plugins.mk
 
 # Core + Playback + System + Network + H264/H265/AAC Parsers & Decoders
+ifeq ($(APP_MODE),player)
+GSTREAMER_PLUGINS := \
+    $(GSTREAMER_PLUGINS_CORE) \
+    $(GSTREAMER_PLUGINS_PLAYBACK) \
+    $(GSTREAMER_PLUGINS_SYS) \
+    $(GSTREAMER_PLUGINS_NET) \
+    $(GSTREAMER_PLUGINS_NET_RESTRICTED) \
+    typefindfunctions \
+    videoparsersbad \
+    audioparsers \
+    isomp4 \
+    matroska \
+    rtsp \
+    rtp \
+    rtpmanager \
+    udp \
+    tcp \
+    soup \
+    androidmedia \
+    openh264
+
+GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0
+else
 GSTREAMER_PLUGINS := \
     $(GSTREAMER_PLUGINS_CORE) \
     $(GSTREAMER_PLUGINS_PLAYBACK) \
@@ -61,6 +87,7 @@ GSTREAMER_PLUGINS := \
     app
 
 GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0 gstreamer-rtsp-server-1.0 gstreamer-app-1.0
+endif
 GSTREAMER_COPY_CACERTIFICATES := no
 GSTREAMER_COPY_FONTS := no
 

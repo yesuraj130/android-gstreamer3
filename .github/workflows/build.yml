@@ -113,33 +113,58 @@ jobs:
           fi
           ls -la my-upload-key.jks
 
-      - name: Build Release APKs per ABI (arm64-v8a & armeabi-v7a)
+      - name: Build All 4 Release APKs (HJM Gstreamer & Gstreamer Player, 64-bit & 32-bit)
         env:
           STORE_PASSWORD: android
           KEY_PASSWORD: android
         run: |
           mkdir -p dist
 
-          echo "Building 64-bit Release APK (arm64-v8a)..."
-          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PtargetAbi=arm64-v8a
-          cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-app-arm64-v8a-release.apk
+          echo "Building HJM Gstreamer 64-bit Release APK (arm64-v8a)..."
+          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PappMode=full -PtargetAbi=arm64-v8a
+          cp app/build/outputs/apk/release/app-release.apk dist/hjm-gstreamer-arm64-v8a-release.apk
 
-          echo "Building 32-bit Release APK (armeabi-v7a)..."
-          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PtargetAbi=armeabi-v7a
-          cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-app-armeabi-v7a-release.apk
+          echo "Building HJM Gstreamer 32-bit Release APK (armeabi-v7a)..."
+          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PappMode=full -PtargetAbi=armeabi-v7a
+          cp app/build/outputs/apk/release/app-release.apk dist/hjm-gstreamer-armeabi-v7a-release.apk
+
+          echo "Cleaning native intermediates before switching to player-only mode..."
+          rm -rf app/.cxx app/build/intermediates/ndkBuild app/build/outputs/apk/release
+
+          echo "Building Gstreamer Player 64-bit Release APK (arm64-v8a)..."
+          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PappMode=player -PtargetAbi=arm64-v8a
+          cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-player-arm64-v8a-release.apk
+
+          echo "Building Gstreamer Player 32-bit Release APK (armeabi-v7a)..."
+          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PappMode=player -PtargetAbi=armeabi-v7a
+          cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-player-armeabi-v7a-release.apk
 
           ls -lh dist/
 
-      - name: Upload 64-bit Release APK Artifact (arm64-v8a)
+      - name: Upload HJM Gstreamer 64-bit Release APK (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: gstreamer-app-arm64-v8a-release
-          path: dist/gstreamer-app-arm64-v8a-release.apk
+          name: hjm-gstreamer-arm64-v8a-release
+          path: dist/hjm-gstreamer-arm64-v8a-release.apk
           retention-days: 14
 
-      - name: Upload 32-bit Release APK Artifact (armeabi-v7a)
+      - name: Upload HJM Gstreamer 32-bit Release APK (armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:
-          name: gstreamer-app-armeabi-v7a-release
-          path: dist/gstreamer-app-armeabi-v7a-release.apk
+          name: hjm-gstreamer-armeabi-v7a-release
+          path: dist/hjm-gstreamer-armeabi-v7a-release.apk
+          retention-days: 14
+
+      - name: Upload Gstreamer Player 64-bit Release APK (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gstreamer-player-arm64-v8a-release
+          path: dist/gstreamer-player-arm64-v8a-release.apk
+          retention-days: 14
+
+      - name: Upload Gstreamer Player 32-bit Release APK (armeabi-v7a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gstreamer-player-armeabi-v7a-release
+          path: dist/gstreamer-player-armeabi-v7a-release.apk
           retention-days: 14

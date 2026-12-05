@@ -1,3 +1,4 @@
 <resources>
-    <string name="app_name">GStreamer Viewer</string>
+    <string name="app_name">HJM Gstreamer</string>
+    <string name="player_app_name">Gstreamer Player</string>
 </resources>
