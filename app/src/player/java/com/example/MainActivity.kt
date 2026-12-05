@@ -33,7 +33,7 @@ class MainActivity : Activity() {
             "rtspsrc location=\"rtsp://192.168.0.107:8552/live\" latency=0 buffer-mode=none drop-on-latency=true ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false",
             "tcpclientsrc host=192.168.0.107 port=5002 ! gdpdepay ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false",
             "videotestsrc is-live=true ! video/x-raw,format=RGBA,width=1280,height=720,framerate=30/1 ! videoconvert ! autovideosink sync=false",
-            "rtspsrc location=rtsp://9627b0bf2a7b.entrypoint.cloud.wowza.com:1935/app-p5260J38/66abe4b9_stream1 protocols=tcp latency=0 buffer-mode=none drop-on-latency=true ! rtph264depay ! h264parse ! decodebin ! videoconvert ! autovideosink sync=false"
+            "rtspsrc location=rtsp://stream.strba.sk:1935/strba/VYHLAD_JAZERO.stream protocols=tcp latency=0 buffer-mode=none drop-on-latency=true ! rtph264depay ! h264parse ! decodebin ! glimagesink sync=false"
         )
     }
 
