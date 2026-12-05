@@ -26,9 +26,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -224,7 +224,7 @@ private fun TerminalHeader(engineState: GstEngineState) {
 
             Spacer(modifier = Modifier.width(12.dp))
             Icon(
-                imageVector = Icons.Default.Terminal,
+                painter = painterResource(R.drawable.ic_terminal),
                 contentDescription = "Terminal Icon",
                 tint = ColorCmd,
                 modifier = Modifier.size(16.dp)
@@ -428,7 +428,7 @@ private fun TerminalControls(
             )
         ) {
             Icon(
-                imageVector = Icons.Default.ContentCopy,
+                painter = painterResource(R.drawable.ic_content_copy),
                 contentDescription = "Copy",
                 modifier = Modifier.size(14.dp)
             )

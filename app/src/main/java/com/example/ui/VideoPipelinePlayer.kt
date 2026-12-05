@@ -24,8 +24,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Tv
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -114,7 +114,7 @@ fun VideoPipelineSection(modifier: Modifier = Modifier) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Default.Tv,
+                        painter = painterResource(R.drawable.ic_tv),
                         contentDescription = "Player Viewport",
                         tint = ColorCmd,
                         modifier = Modifier.size(20.dp)
@@ -231,7 +231,7 @@ fun VideoPipelineSection(modifier: Modifier = Modifier) {
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Default.Tv,
+                            painter = painterResource(R.drawable.ic_tv),
                             contentDescription = "Video Surface",
                             tint = Color(0xFF484F58),
                             modifier = Modifier.size(32.dp)
@@ -473,7 +473,7 @@ fun VideoPipelineSection(modifier: Modifier = Modifier) {
                 )
             ) {
                 Icon(
-                    imageVector = Icons.Default.Stop,
+                    painter = painterResource(R.drawable.ic_stop),
                     contentDescription = "Stop Pipeline",
                     modifier = Modifier.size(18.dp)
                 )

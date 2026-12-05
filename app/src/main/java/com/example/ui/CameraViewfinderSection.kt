@@ -37,15 +37,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.Cameraswitch
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Router
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -210,7 +204,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Default.Videocam,
+                        painter = painterResource(R.drawable.ic_videocam),
                         contentDescription = "Camera Viewfinder",
                         tint = ColorCmd,
                         modifier = Modifier.size(18.dp)
@@ -249,7 +243,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Security,
+                        painter = painterResource(R.drawable.ic_security),
                         contentDescription = "Permissions Required",
                         tint = ColorCmd,
                         modifier = Modifier.size(44.dp)
@@ -292,7 +286,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CameraAlt,
+                            painter = painterResource(R.drawable.ic_camera_alt),
                             contentDescription = "Grant Access",
                             modifier = Modifier.size(18.dp)
                         )
@@ -621,7 +615,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Cameraswitch,
+                            painter = painterResource(R.drawable.ic_cameraswitch),
                             contentDescription = "Switch Camera",
                             modifier = Modifier.size(16.dp)
                         )
@@ -796,7 +790,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Stop,
+                            painter = painterResource(R.drawable.ic_stop),
                             contentDescription = "Stop AppSrc Camera",
                             modifier = Modifier.size(16.dp)
                         )
@@ -976,7 +970,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Stop,
+                            painter = painterResource(R.drawable.ic_stop),
                             contentDescription = "Stop AppSrc Camera",
                             modifier = Modifier.size(16.dp)
                         )
@@ -1240,7 +1234,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Stop,
+                            painter = painterResource(R.drawable.ic_stop),
                             contentDescription = "Stop Camera Preview",
                             modifier = Modifier.size(16.dp)
                         )
@@ -1271,7 +1265,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    imageVector = Icons.Default.Router,
+                                    painter = painterResource(R.drawable.ic_router),
                                     contentDescription = "RTSP Server",
                                     tint = ColorCmd,
                                     modifier = Modifier.size(20.dp)
@@ -1609,7 +1603,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                                 )
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Stop,
+                                    painter = painterResource(R.drawable.ic_stop),
                                     contentDescription = "Stop RTSP Server",
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -1671,7 +1665,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                                         modifier = Modifier.testTag("copy_rtsp_url_button")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.ContentCopy,
+                                            painter = painterResource(R.drawable.ic_content_copy),
                                             contentDescription = "Copy RTSP URL",
                                             tint = ColorCmd,
                                             modifier = Modifier.size(18.dp)
@@ -1730,7 +1724,7 @@ fun CameraViewfinderSection(modifier: Modifier = Modifier) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Mic,
+                        painter = painterResource(R.drawable.ic_mic),
                         contentDescription = "Mic Ready",
                         tint = if (hasMicPermission) ColorSuccess else ColorCmd,
                         modifier = Modifier.size(16.dp)

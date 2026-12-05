@@ -9,11 +9,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
@@ -92,7 +90,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 },
                 icon = {
                     Icon(
-                        imageVector = Icons.Default.PlayCircle,
+                        painter = painterResource(R.drawable.ic_play_circle),
                         contentDescription = "Player Tab",
                         tint = if (selectedTabIndex == 0) ColorCmd else ColorText
                     )
@@ -123,7 +121,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 },
                 icon = {
                     Icon(
-                        imageVector = Icons.Default.Videocam,
+                        painter = painterResource(R.drawable.ic_videocam),
                         contentDescription = "Camera Viewfinder Tab",
                         tint = if (selectedTabIndex == 1) ColorCmd else ColorText
                     )
@@ -154,7 +152,7 @@ fun MainScreen(modifier: Modifier = Modifier) {
                 },
                 icon = {
                     Icon(
-                        imageVector = Icons.Default.Terminal,
+                        painter = painterResource(R.drawable.ic_terminal),
                         contentDescription = "Terminal Logs Tab",
                         tint = if (selectedTabIndex == 2) ColorCmd else ColorText
                     )
