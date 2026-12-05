@@ -1,9 +1,11 @@
 package com.example
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -73,25 +75,27 @@ class PlayerActivity : Activity() {
     private lateinit var statusDetailView: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var logTextView: TextView
-    private lateinit var dragHandleContainer: FrameLayout
 
     private var baseHeaderPadH = 0
     private var baseHeaderPadV = 0
     private var topCutoutInset = 0
     private var topPullZonePx = 0
+    private var bottomPullZonePx = 0
     private var touchSlop = 24
     private var dpadScrollStepPx = 180
 
     private var consumedWakeKeyCode = -1
     private var consumedWakeTouch = false
 
-    // Notification-tray slide gesture state
+    // Notification-tray layout-height slide gesture state (never uses translationY over SurfaceView)
     private enum class DragMode { NONE, PULL_DOWN, PULL_UP }
     private var dragMode = DragMode.NONE
     private var dragStartX = 0f
     private var dragStartY = 0f
+    private var dragStartHeight = 0
     private var dragActive = false
     private var velocityTracker: VelocityTracker? = null
+    private var trayHeightAnimator: ValueAnimator? = null
 
     private val hideOverlayRunnable = Runnable {
         if (!isClosing && hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled && !userTrayExpanded) {
@@ -151,6 +155,7 @@ class PlayerActivity : Activity() {
             baseHeaderPadH = (16 * density).toInt()
             baseHeaderPadV = (10 * density).toInt()
             topPullZonePx = (96 * density).toInt()
+            bottomPullZonePx = (56 * density).toInt()
             dpadScrollStepPx = (160 * density).toInt()
             touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
@@ -197,6 +202,8 @@ class PlayerActivity : Activity() {
             }
 
             val surfaceView = SurfaceView(this).apply {
+                setZOrderOnTop(false)
+                setZOrderMediaOverlay(false)
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -246,7 +253,7 @@ class PlayerActivity : Activity() {
 
             statusHeader = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(baseHeaderPadH, baseHeaderPadV, baseHeaderPadH, (6 * density).toInt())
+                setPadding(baseHeaderPadH, baseHeaderPadV, baseHeaderPadH, baseHeaderPadV)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -288,7 +295,7 @@ class PlayerActivity : Activity() {
                 textSize = 12f
                 setTextColor(Color.parseColor("#FFDCE4EC"))
                 setLineSpacing(2f * density, 1.0f)
-                setPadding(baseHeaderPadH, (6 * density).toInt(), baseHeaderPadH, (12 * density).toInt())
+                setPadding(baseHeaderPadH, (4 * density).toInt(), baseHeaderPadH, (16 * density).toInt())
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -306,34 +313,12 @@ class PlayerActivity : Activity() {
                 addView(logTextView)
             }
 
-            val handlePill = View(this).apply {
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#88FFFFFF"))
-                    cornerRadius = 3f * density
-                }
-                layoutParams = FrameLayout.LayoutParams(
-                    (44 * density).toInt(),
-                    (4 * density).toInt(),
-                    Gravity.CENTER
-                )
-            }
-
-            dragHandleContainer = FrameLayout(this).apply {
-                val hPad = (6 * density).toInt()
-                setPadding(0, hPad, 0, hPad)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                addView(handlePill)
-            }
-
             trayContainer.addView(statusHeader)
             trayContainer.addView(logScrollView)
-            trayContainer.addView(dragHandleContainer)
 
             rootLayout.addView(surfaceView)
             rootLayout.addView(trayContainer)
+            trayContainer.bringToFront()
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 rootLayout.setOnApplyWindowInsetsListener { _, insets ->
@@ -342,7 +327,7 @@ class PlayerActivity : Activity() {
                         baseHeaderPadH,
                         baseHeaderPadV + topCutoutInset,
                         baseHeaderPadH,
-                        (6 * density).toInt()
+                        baseHeaderPadV
                     )
                     insets
                 }
@@ -360,6 +345,63 @@ class PlayerActivity : Activity() {
 
     private fun isEffectivelyExpanded(): Boolean {
         return userTrayExpanded || !hasVideoFrame
+    }
+
+    private fun cancelTrayAnimator() {
+        trayHeightAnimator?.cancel()
+        trayHeightAnimator = null
+    }
+
+    private fun measureCollapsedHeaderHeight(): Int {
+        val existing = statusHeader.height
+        if (existing > 0) return existing
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(
+            rootLayout.width.coerceAtLeast(resources.displayMetrics.widthPixels),
+            View.MeasureSpec.EXACTLY
+        )
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        statusHeader.measure(widthSpec, heightSpec)
+        return statusHeader.measuredHeight.coerceAtLeast(1)
+    }
+
+    private fun applyTrayLayoutHeight(heightPx: Int) {
+        val lp = trayContainer.layoutParams as FrameLayout.LayoutParams
+        if (lp.height != heightPx) {
+            lp.height = heightPx
+            trayContainer.layoutParams = lp
+        }
+        trayContainer.bringToFront()
+        rootLayout.requestLayout()
+        rootLayout.invalidate()
+    }
+
+    private fun animateTrayHeight(fromPx: Int, toPx: Int, onEnd: () -> Unit) {
+        cancelTrayAnimator()
+        val animator = ValueAnimator.ofInt(fromPx, toPx).apply {
+            duration = TRAY_ANIM_MS
+            addUpdateListener { anim ->
+                if (!isClosing && !isDestroyed) {
+                    applyTrayLayoutHeight(anim.animatedValue as Int)
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (trayHeightAnimator === animation) {
+                        trayHeightAnimator = null
+                    }
+                    if (!cancelled && !isClosing && !isDestroyed) {
+                        onEnd()
+                    }
+                }
+            })
+        }
+        trayHeightAnimator = animator
+        animator.start()
     }
 
     private fun appendLogLine(line: String) {
@@ -473,6 +515,7 @@ class PlayerActivity : Activity() {
 
     private fun refreshTrayUi(autoHideIfPlaying: Boolean) {
         if (!::trayContainer.isInitialized) return
+        cancelTrayAnimator()
 
         val expanded = isEffectivelyExpanded()
         statusTitleView.setTextColor(statusColor)
@@ -486,15 +529,11 @@ class PlayerActivity : Activity() {
             statusDetailView.visibility = View.GONE
         }
 
-        val lp = trayContainer.layoutParams as FrameLayout.LayoutParams
         if (expanded) {
-            lp.height = FrameLayout.LayoutParams.MATCH_PARENT
-            trayContainer.layoutParams = lp
             trayContainer.setBackgroundColor(Color.parseColor("#E60A0E12"))
             logScrollView.visibility = View.VISIBLE
-            dragHandleContainer.visibility = View.VISIBLE
-            trayContainer.translationY = 0f
             trayContainer.visibility = View.VISIBLE
+            applyTrayLayoutHeight(FrameLayout.LayoutParams.MATCH_PARENT)
             overlayVisible = true
             mainHandler.removeCallbacks(hideOverlayRunnable)
             logScrollView.post {
@@ -503,13 +542,10 @@ class PlayerActivity : Activity() {
                 }
             }
         } else {
-            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
-            trayContainer.layoutParams = lp
             trayContainer.setBackgroundColor(Color.parseColor("#B3000000"))
             logScrollView.visibility = View.GONE
-            dragHandleContainer.visibility = View.VISIBLE
-            trayContainer.translationY = 0f
             trayContainer.visibility = if (overlayVisible) View.VISIBLE else View.GONE
+            applyTrayLayoutHeight(FrameLayout.LayoutParams.WRAP_CONTENT)
 
             mainHandler.removeCallbacks(hideOverlayRunnable)
             if (autoHideIfPlaying && overlayVisible && currentState == "PLAYING" && !reconnectScheduled) {
@@ -520,26 +556,21 @@ class PlayerActivity : Activity() {
 
     private fun expandTrayAnimated() {
         if (userTrayExpanded) return
+        val screenH = rootLayout.height.coerceAtLeast(1)
+        val startH = if (isOverlayVisible()) trayContainer.height.coerceAtLeast(measureCollapsedHeaderHeight()) else measureCollapsedHeaderHeight()
+
         userTrayExpanded = true
         overlayVisible = true
         mainHandler.removeCallbacks(hideOverlayRunnable)
-
-        val screenH = rootLayout.height.coerceAtLeast(1).toFloat()
-        val lp = trayContainer.layoutParams as FrameLayout.LayoutParams
-        lp.height = FrameLayout.LayoutParams.MATCH_PARENT
-        trayContainer.layoutParams = lp
         trayContainer.setBackgroundColor(Color.parseColor("#E60A0E12"))
         logScrollView.visibility = View.VISIBLE
-        dragHandleContainer.visibility = View.VISIBLE
         trayContainer.visibility = View.VISIBLE
-        trayContainer.translationY = -screenH * 0.75f
-        trayContainer.animate()
-            .translationY(0f)
-            .setDuration(TRAY_ANIM_MS)
-            .withEndAction {
-                logScrollView.fullScroll(View.FOCUS_DOWN)
-            }
-            .start()
+        applyTrayLayoutHeight(startH)
+
+        animateTrayHeight(startH, screenH) {
+            applyTrayLayoutHeight(FrameLayout.LayoutParams.MATCH_PARENT)
+            logScrollView.fullScroll(View.FOCUS_DOWN)
+        }
     }
 
     private fun collapseTrayAnimated() {
@@ -549,17 +580,14 @@ class PlayerActivity : Activity() {
             refreshTrayUi(autoHideIfPlaying = false)
             return
         }
-        val screenH = rootLayout.height.coerceAtLeast(1).toFloat()
-        trayContainer.animate()
-            .translationY(-screenH)
-            .setDuration(TRAY_ANIM_MS)
-            .withEndAction {
-                userTrayExpanded = false
-                overlayVisible = true
-                trayContainer.translationY = 0f
-                refreshTrayUi(autoHideIfPlaying = true)
-            }
-            .start()
+        val currentH = trayContainer.height.coerceAtLeast(measureCollapsedHeaderHeight())
+        val targetH = measureCollapsedHeaderHeight()
+
+        animateTrayHeight(currentH, targetH) {
+            userTrayExpanded = false
+            overlayVisible = true
+            refreshTrayUi(autoHideIfPlaying = true)
+        }
     }
 
     private fun isOverlayVisible(): Boolean {
@@ -616,7 +644,7 @@ class PlayerActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        val screenH = rootLayout.height.coerceAtLeast(1).toFloat()
+        val screenH = rootLayout.height.coerceAtLeast(1)
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -632,6 +660,7 @@ class PlayerActivity : Activity() {
                     val pullLimit = maxOf(topPullZonePx + topCutoutInset, if (isOverlayVisible()) trayContainer.height else 0)
                     if (ev.rawY <= pullLimit) {
                         dragMode = DragMode.PULL_DOWN
+                        dragStartHeight = if (isOverlayVisible()) trayContainer.height else measureCollapsedHeaderHeight()
                         return true
                     }
                     if (!isOverlayVisible()) {
@@ -644,10 +673,11 @@ class PlayerActivity : Activity() {
                     }
                 } else if (userTrayExpanded && hasVideoFrame) {
                     val inHeader = ev.rawY <= statusHeader.bottom
-                    val inHandle = ev.rawY >= trayContainer.height - dragHandleContainer.height - (24 * resources.displayMetrics.density)
+                    val inBottomZone = ev.rawY >= screenH - bottomPullZonePx
                     val atLogBottom = !logScrollView.canScrollVertically(1)
-                    if (inHeader || inHandle || atLogBottom) {
+                    if (inHeader || inBottomZone || atLogBottom) {
                         dragMode = DragMode.PULL_UP
+                        dragStartHeight = trayContainer.height.coerceAtLeast(screenH)
                     }
                 }
             }
@@ -660,18 +690,16 @@ class PlayerActivity : Activity() {
                 if (dragMode == DragMode.PULL_DOWN) {
                     if (!dragActive && dy > touchSlop && dy > abs(dx)) {
                         dragActive = true
+                        cancelTrayAnimator()
                         mainHandler.removeCallbacks(hideOverlayRunnable)
-                        val lp = trayContainer.layoutParams as FrameLayout.LayoutParams
-                        lp.height = FrameLayout.LayoutParams.MATCH_PARENT
-                        trayContainer.layoutParams = lp
                         trayContainer.setBackgroundColor(Color.parseColor("#E60A0E12"))
                         logScrollView.visibility = View.VISIBLE
-                        dragHandleContainer.visibility = View.VISIBLE
                         trayContainer.visibility = View.VISIBLE
                     }
                     if (dragActive) {
-                        val ty = (ev.rawY - screenH).coerceIn(-screenH, 0f)
-                        trayContainer.translationY = ty
+                        val minH = measureCollapsedHeaderHeight()
+                        val newH = (dragStartHeight + dy.toInt()).coerceIn(minH, screenH)
+                        applyTrayLayoutHeight(newH)
                         return true
                     }
                     return true
@@ -680,10 +708,12 @@ class PlayerActivity : Activity() {
                 if (dragMode == DragMode.PULL_UP) {
                     if (!dragActive && dy < -touchSlop && abs(dy) > abs(dx)) {
                         dragActive = true
+                        cancelTrayAnimator()
                     }
                     if (dragActive) {
-                        val ty = dy.coerceIn(-screenH, 0f)
-                        trayContainer.translationY = ty
+                        val minH = measureCollapsedHeaderHeight()
+                        val newH = (dragStartHeight + dy.toInt()).coerceIn(minH, screenH)
+                        applyTrayLayoutHeight(newH)
                         return true
                     }
                 }
@@ -702,7 +732,6 @@ class PlayerActivity : Activity() {
                     dragActive = false
 
                     if (!wasDragging) {
-                        // Simple tap on top status bar wakes/keeps overlay visible
                         if (!isOverlayVisible()) {
                             showOverlayOnUserInput()
                         } else if (hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled) {
@@ -711,27 +740,21 @@ class PlayerActivity : Activity() {
                         return true
                     }
 
-                    val pulledFraction = (ev.rawY / screenH).coerceIn(0f, 1f)
-                    if (pulledFraction > 0.18f || vy > 700f) {
+                    val currentH = trayContainer.height.coerceAtLeast(measureCollapsedHeaderHeight())
+                    val pulledFraction = currentH.toFloat() / screenH.toFloat()
+                    if (pulledFraction > 0.22f || vy > 700f) {
                         userTrayExpanded = true
                         overlayVisible = true
-                        trayContainer.animate()
-                            .translationY(0f)
-                            .setDuration(TRAY_ANIM_MS)
-                            .withEndAction {
-                                logScrollView.fullScroll(View.FOCUS_DOWN)
-                            }
-                            .start()
+                        animateTrayHeight(currentH, screenH) {
+                            applyTrayLayoutHeight(FrameLayout.LayoutParams.MATCH_PARENT)
+                            logScrollView.fullScroll(View.FOCUS_DOWN)
+                        }
                     } else {
-                        trayContainer.animate()
-                            .translationY(-screenH)
-                            .setDuration(TRAY_ANIM_MS)
-                            .withEndAction {
-                                userTrayExpanded = false
-                                trayContainer.translationY = 0f
-                                refreshTrayUi(autoHideIfPlaying = true)
-                            }
-                            .start()
+                        val targetH = measureCollapsedHeaderHeight()
+                        animateTrayHeight(currentH, targetH) {
+                            userTrayExpanded = false
+                            refreshTrayUi(autoHideIfPlaying = true)
+                        }
                     }
                     return true
                 }
@@ -742,14 +765,14 @@ class PlayerActivity : Activity() {
                     dragActive = false
 
                     if (wasDragging) {
-                        val pushedFraction = (-trayContainer.translationY / screenH).coerceIn(0f, 1f)
-                        if (pushedFraction > 0.15f || vy < -700f) {
+                        val currentH = trayContainer.height.coerceAtLeast(measureCollapsedHeaderHeight())
+                        val collapsedFraction = (screenH - currentH).toFloat() / screenH.toFloat()
+                        if (collapsedFraction > 0.15f || vy < -700f) {
                             collapseTrayAnimated()
                         } else {
-                            trayContainer.animate()
-                                .translationY(0f)
-                                .setDuration(TRAY_ANIM_MS)
-                                .start()
+                            animateTrayHeight(currentH, screenH) {
+                                applyTrayLayoutHeight(FrameLayout.LayoutParams.MATCH_PARENT)
+                            }
                         }
                         return true
                     }
@@ -786,6 +809,7 @@ class PlayerActivity : Activity() {
 
     private fun cancelPendingTimers() {
         reconnectScheduled = false
+        cancelTrayAnimator()
         mainHandler.removeCallbacks(hideOverlayRunnable)
         mainHandler.removeCallbacks(stablePlayingRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
