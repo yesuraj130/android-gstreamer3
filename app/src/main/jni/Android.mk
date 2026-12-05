@@ -59,6 +59,8 @@ GSTREAMER_PLUGINS := \
     tcp \
     soup \
     androidmedia \
+    videofilter \
+    x264 \
     openh264
 
 GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0
