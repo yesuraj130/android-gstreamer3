@@ -39,26 +39,32 @@ endif
 GSTREAMER_NDK_BUILD_PATH := $(GSTREAMER_ROOT)/share/gst-android/ndk-build
 include $(GSTREAMER_NDK_BUILD_PATH)/plugins.mk
 
-# Full GStreamer plugin set (skipping camerabin, broken GStreamer 1.28 lcevcdecoder, and app in player mode)
+# Proven working base + explicit safe codecs, libav, effects, visualizations, and gdp
 ifeq ($(APP_MODE),player)
-GSTREAMER_PLUGINS := $(filter-out app camerabin lcevcdecoder lcevcdec lcevcencoder, \
+GSTREAMER_PLUGINS := $(filter-out app camerabin, \
     $(GSTREAMER_PLUGINS_CORE) \
     $(GSTREAMER_PLUGINS_PLAYBACK) \
-    $(GSTREAMER_PLUGINS_CODECS) \
-    $(GSTREAMER_PLUGINS_CODECS_RESTRICTED) \
-    $(GSTREAMER_PLUGINS_CODECS_GPL) \
     $(GSTREAMER_PLUGINS_SYS) \
     $(GSTREAMER_PLUGINS_NET) \
     $(GSTREAMER_PLUGINS_NET_RESTRICTED) \
-    $(GSTREAMER_PLUGINS_EFFECTS) \
-    $(GSTREAMER_PLUGINS_VIS) \
-    $(GSTREAMER_PLUGINS_ENCODING) \
-    libav \
     typefindfunctions \
     videoparsersbad \
     audioparsers \
     isomp4 \
     matroska \
+    mpegtsdemux \
+    mpegtsmux \
+    avi \
+    flv \
+    ogg \
+    wavparse \
+    opus \
+    vorbis \
+    vpx \
+    jpeg \
+    png \
+    flac \
+    subparse \
     rtsp \
     rtp \
     rtpmanager \
@@ -68,29 +74,47 @@ GSTREAMER_PLUGINS := $(filter-out app camerabin lcevcdecoder lcevcdec lcevcencod
     soup \
     androidmedia \
     videofilter \
+    videocrop \
+    videobox \
+    deinterlace \
+    alpha \
+    equalizer \
+    audiofx \
+    coloreffects \
+    effectv \
+    goom \
+    goom2k1 \
+    audiovisualizers \
     x264 \
-    openh264)
+    openh264 \
+    libav)
 
 GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0
 else
-GSTREAMER_PLUGINS := $(filter-out camerabin lcevcdecoder lcevcdec lcevcencoder, \
+GSTREAMER_PLUGINS := $(filter-out camerabin, \
     $(GSTREAMER_PLUGINS_CORE) \
     $(GSTREAMER_PLUGINS_PLAYBACK) \
-    $(GSTREAMER_PLUGINS_CODECS) \
-    $(GSTREAMER_PLUGINS_CODECS_RESTRICTED) \
-    $(GSTREAMER_PLUGINS_CODECS_GPL) \
     $(GSTREAMER_PLUGINS_SYS) \
     $(GSTREAMER_PLUGINS_NET) \
     $(GSTREAMER_PLUGINS_NET_RESTRICTED) \
-    $(GSTREAMER_PLUGINS_EFFECTS) \
-    $(GSTREAMER_PLUGINS_VIS) \
-    $(GSTREAMER_PLUGINS_ENCODING) \
-    libav \
     typefindfunctions \
     videoparsersbad \
     audioparsers \
     isomp4 \
     matroska \
+    mpegtsdemux \
+    mpegtsmux \
+    avi \
+    flv \
+    ogg \
+    wavparse \
+    opus \
+    vorbis \
+    vpx \
+    jpeg \
+    png \
+    flac \
+    subparse \
     rtsp \
     rtp \
     rtpmanager \
@@ -100,8 +124,20 @@ GSTREAMER_PLUGINS := $(filter-out camerabin lcevcdecoder lcevcdec lcevcencoder, 
     soup \
     androidmedia \
     videofilter \
+    videocrop \
+    videobox \
+    deinterlace \
+    alpha \
+    equalizer \
+    audiofx \
+    coloreffects \
+    effectv \
+    goom \
+    goom2k1 \
+    audiovisualizers \
     x264 \
     openh264 \
+    libav \
     app)
 
 GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0 gstreamer-rtsp-server-1.0 gstreamer-app-1.0
