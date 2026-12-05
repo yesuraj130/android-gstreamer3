@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -28,6 +29,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.example.gstreamer.GStreamerBridge
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -44,6 +47,7 @@ class PlayerActivity : Activity() {
         private const val OVERLAY_AUTO_HIDE_MS = 4_000L
         private const val MAX_LOG_LINES = 400
         private const val TRAY_ANIM_MS = 220L
+        private const val LIVE_STATS_INTERVAL_MS = 1_000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -64,6 +68,15 @@ class PlayerActivity : Activity() {
     private var userTrayExpanded = false
     private var overlayVisible = true
 
+    private var launchStartElapsedMs: Long = 0L
+    private var surfaceWidth: Int = 0
+    private var surfaceHeight: Int = 0
+    private var sysInfoLogged = false
+
+    private var liveStatsPolling = false
+    private var prevStatsRendered: Long = -1L
+    private var prevStatsSampleMs: Long = 0L
+
     private var reconnectScheduled = false
     private var currentRetryDelayMs = INITIAL_RETRY_DELAY_MS
     private var reconnectSecondsLeft = 0
@@ -73,6 +86,7 @@ class PlayerActivity : Activity() {
     private lateinit var statusHeader: LinearLayout
     private lateinit var statusTitleView: TextView
     private lateinit var statusDetailView: TextView
+    private lateinit var liveStatsView: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var logTextView: TextView
 
@@ -127,6 +141,22 @@ class PlayerActivity : Activity() {
                     launchPipeline(isRetry = true)
                 }
             }
+        }
+    }
+
+    private val liveStatsRunnable = object : Runnable {
+        override fun run() {
+            if (!liveStatsPolling || !shouldShowLiveStats()) {
+                liveStatsPolling = false
+                return
+            }
+            GStreamerBridge.getLiveStats(sessionId) { raw ->
+                mainHandler.post {
+                    if (!liveStatsPolling || isClosing || isFinishing || isDestroyed) return@post
+                    updateLiveStatsDisplay(raw)
+                }
+            }
+            mainHandler.postDelayed(this, LIVE_STATS_INTERVAL_MS)
         }
     }
 
@@ -212,6 +242,11 @@ class PlayerActivity : Activity() {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         try {
                             surfaceReady = true
+                            val frame = holder.surfaceFrame
+                            if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                                surfaceWidth = frame.width()
+                                surfaceHeight = frame.height()
+                            }
                             GStreamerBridge.setSurface(sessionId, holder.surface)
                             if (!reconnectScheduled) {
                                 launchPipeline(isRetry = false)
@@ -223,6 +258,17 @@ class PlayerActivity : Activity() {
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                         try {
+                            if (width > 0 && height > 0 && (width != surfaceWidth || height != surfaceHeight)) {
+                                val hadPrev = surfaceWidth > 0 && surfaceHeight > 0
+                                surfaceWidth = width
+                                surfaceHeight = height
+                                if (sysInfoLogged) {
+                                    appendLogLine(
+                                        if (hadPrev) "[SYS] Surface resized: ${width}x${height}"
+                                        else "[SYS] Surface: ${width}x${height}"
+                                    )
+                                }
+                            }
                             GStreamerBridge.setSurface(sessionId, holder.surface)
                         } catch (t: Throwable) {
                             CrashGuard.showErrorDialog(this@PlayerActivity, "Surface Update Error", t)
@@ -290,6 +336,22 @@ class PlayerActivity : Activity() {
             statusHeader.addView(statusTitleView)
             statusHeader.addView(statusDetailView)
 
+            liveStatsView = TextView(this).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                setTextColor(Color.parseColor("#FF80CBC4"))
+                setBackgroundColor(Color.parseColor("#CC111820"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(baseHeaderPadH, (4 * density).toInt(), baseHeaderPadH, (4 * density).toInt())
+                text = "LIVE  -- fps | drop: -- | up: --:--:--"
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+
             logTextView = TextView(this).apply {
                 typeface = Typeface.MONOSPACE
                 textSize = 12f
@@ -314,6 +376,7 @@ class PlayerActivity : Activity() {
             }
 
             trayContainer.addView(statusHeader)
+            trayContainer.addView(liveStatsView)
             trayContainer.addView(logScrollView)
 
             rootLayout.addView(surfaceView)
@@ -423,12 +486,128 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun getLocalIpv4Address(): String {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "none"
+            var fallback: String? = null
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (addr.isSiteLocalAddress) {
+                            return ip
+                        }
+                        if (fallback == null) {
+                            fallback = ip
+                        }
+                    }
+                }
+            }
+            fallback ?: "none"
+        } catch (_: Throwable) {
+            "unknown"
+        }
+    }
+
+    private fun formatUptime(ms: Long): String {
+        val totalSec = (ms / 1_000L).coerceAtLeast(0L)
+        val hours = totalSec / 3_600L
+        val minutes = (totalSec % 3_600L) / 60L
+        val seconds = totalSec % 60L
+        return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+    }
+
+    private fun shouldShowLiveStats(): Boolean {
+        return hasVideoFrame && isEffectivelyExpanded() && !isClosing && !isFinishing && !isDestroyed
+    }
+
+    private fun stopLiveStatsPolling() {
+        liveStatsPolling = false
+        mainHandler.removeCallbacks(liveStatsRunnable)
+    }
+
+    private fun syncLiveStatsVisibilityAndPolling() {
+        if (!::liveStatsView.isInitialized) return
+        if (shouldShowLiveStats()) {
+            liveStatsView.visibility = View.VISIBLE
+            if (!liveStatsPolling) {
+                liveStatsPolling = true
+                prevStatsRendered = -1L
+                prevStatsSampleMs = 0L
+                mainHandler.removeCallbacks(liveStatsRunnable)
+                mainHandler.post(liveStatsRunnable)
+            }
+        } else {
+            liveStatsView.visibility = View.GONE
+            stopLiveStatsPolling()
+        }
+    }
+
+    private fun updateLiveStatsDisplay(raw: String?) {
+        if (!::liveStatsView.isInitialized) return
+        if (raw.isNullOrBlank()) {
+            prevStatsRendered = -1L
+            prevStatsSampleMs = 0L
+            liveStatsView.text = "LIVE  -- | state: $currentState"
+            return
+        }
+        val parts = raw.split('|')
+        if (parts.size < 6) return
+
+        val hasStats = parts[0] == "1"
+        val rendered = parts[1].toLongOrNull() ?: 0L
+        val dropped = parts[2].toLongOrNull() ?: 0L
+        val posMs = parts[3].toLongOrNull() ?: -1L
+        val width = parts[4].toIntOrNull() ?: 0
+        val height = parts[5].toIntOrNull() ?: 0
+
+        val nowMs = SystemClock.elapsedRealtime()
+        val uptimeMs = when {
+            posMs >= 0L -> posMs
+            launchStartElapsedMs > 0L -> (nowMs - launchStartElapsedMs).coerceAtLeast(0L)
+            else -> 0L
+        }
+        val uptimeStr = formatUptime(uptimeMs)
+        val resPart = if (width > 0 && height > 0) " | ${width}x${height}" else ""
+
+        if (hasStats) {
+            val fpsStr = if (prevStatsRendered >= 0L && rendered >= prevStatsRendered && nowMs > prevStatsSampleMs) {
+                val dtSec = (nowMs - prevStatsSampleMs) / 1_000.0
+                val fps = (rendered - prevStatsRendered) / dtSec
+                String.format(Locale.US, "%.1f fps", fps)
+            } else {
+                "-- fps"
+            }
+            prevStatsRendered = rendered
+            prevStatsSampleMs = nowMs
+            liveStatsView.text = "LIVE  $fpsStr | drop: $dropped | up: $uptimeStr$resPart"
+        } else {
+            prevStatsRendered = -1L
+            prevStatsSampleMs = 0L
+            liveStatsView.text = "LIVE  up: $uptimeStr$resPart"
+        }
+    }
+
     private fun launchPipeline(isRetry: Boolean) {
         if (isClosing || isFinishing || isDestroyed) return
+        launchStartElapsedMs = SystemClock.elapsedRealtime()
+        prevStatsRendered = -1L
+        prevStatsSampleMs = 0L
         currentState = if (isRetry) "RECONNECTING" else "CONNECTING"
         statusTitle = if (isRetry) "RECONNECTING..." else "CONNECTING..."
         statusColor = Color.parseColor("#FFFFD600")
         overlayVisible = true
+
+        if (!sysInfoLogged) {
+            sysInfoLogged = true
+            val ip = getLocalIpv4Address()
+            val surfText = if (surfaceWidth > 0 && surfaceHeight > 0) "${surfaceWidth}x${surfaceHeight}" else "pending"
+            appendLogLine("[SYS] LAN IP: $ip | Surface: $surfText")
+        }
 
         appendLogLine(if (isRetry) "> retry gst-launch-1.0 $pipeline" else "> gst-launch-1.0 $pipeline")
         refreshTrayUi(autoHideIfPlaying = false)
@@ -445,9 +624,14 @@ class PlayerActivity : Activity() {
 
     private fun handleFirstFrameRendered() {
         if (isClosing || isFinishing || isDestroyed) return
+        val elapsedMs = if (launchStartElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - launchStartElapsedMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        appendLogLine("[VIDEO] First video frame rendered in ${elapsedMs}ms")
         if (!hasVideoFrame) {
             hasVideoFrame = true
-            appendLogLine("[VIDEO] First video frame rendered")
             refreshTrayUi(autoHideIfPlaying = true)
         }
     }
@@ -552,6 +736,7 @@ class PlayerActivity : Activity() {
                 mainHandler.postDelayed(hideOverlayRunnable, OVERLAY_AUTO_HIDE_MS)
             }
         }
+        syncLiveStatsVisibilityAndPolling()
     }
 
     private fun expandTrayAnimated() {
@@ -565,6 +750,7 @@ class PlayerActivity : Activity() {
         trayContainer.setBackgroundColor(Color.parseColor("#E60A0E12"))
         logScrollView.visibility = View.VISIBLE
         trayContainer.visibility = View.VISIBLE
+        syncLiveStatsVisibilityAndPolling()
         applyTrayLayoutHeight(startH)
 
         animateTrayHeight(startH, screenH) {
@@ -583,6 +769,7 @@ class PlayerActivity : Activity() {
         val currentH = trayContainer.height.coerceAtLeast(measureCollapsedHeaderHeight())
         val targetH = measureCollapsedHeaderHeight()
 
+        stopLiveStatsPolling()
         animateTrayHeight(currentH, targetH) {
             userTrayExpanded = false
             overlayVisible = true
@@ -693,6 +880,7 @@ class PlayerActivity : Activity() {
                         cancelTrayAnimator()
                         mainHandler.removeCallbacks(hideOverlayRunnable)
                         trayContainer.setBackgroundColor(Color.parseColor("#E60A0E12"))
+                        liveStatsView.visibility = if (hasVideoFrame) View.VISIBLE else View.GONE
                         logScrollView.visibility = View.VISIBLE
                         trayContainer.visibility = View.VISIBLE
                     }
@@ -745,6 +933,7 @@ class PlayerActivity : Activity() {
                     if (pulledFraction > 0.22f || vy > 700f) {
                         userTrayExpanded = true
                         overlayVisible = true
+                        syncLiveStatsVisibilityAndPolling()
                         animateTrayHeight(currentH, screenH) {
                             applyTrayLayoutHeight(FrameLayout.LayoutParams.MATCH_PARENT)
                             logScrollView.fullScroll(View.FOCUS_DOWN)
@@ -810,6 +999,7 @@ class PlayerActivity : Activity() {
     private fun cancelPendingTimers() {
         reconnectScheduled = false
         cancelTrayAnimator()
+        stopLiveStatsPolling()
         mainHandler.removeCallbacks(hideOverlayRunnable)
         mainHandler.removeCallbacks(stablePlayingRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
@@ -830,10 +1020,12 @@ class PlayerActivity : Activity() {
     override fun onResume() {
         super.onResume()
         CrashGuard.setActiveActivity(this)
+        syncLiveStatsVisibilityAndPolling()
     }
 
     override fun onPause() {
         CrashGuard.setActiveActivity(null)
+        stopLiveStatsPolling()
         if (isFinishing) {
             closeSessionOnce()
         }

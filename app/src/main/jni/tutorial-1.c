@@ -118,11 +118,241 @@ static void notify_java_first_frame(void) {
     }
 }
 
+static uint32_t last_latency_log_gen = 0;
+static gboolean last_latency_log_live = FALSE;
+static guint64 last_latency_log_min_ms = 0;
+static guint64 last_latency_log_max_ms = G_MAXUINT64;
+static gboolean last_latency_log_has_max = FALSE;
+
+static GstElement *find_sink_with_stats_in_bin(GstBin *bin, gboolean video_only) {
+    if (bin == NULL) return NULL;
+    GstElement *found = NULL;
+    GstIterator *it = gst_bin_iterate_recurse(bin);
+    GValue item = G_VALUE_INIT;
+    int resyncs = 0;
+    while (found == NULL) {
+        GstIteratorResult res = gst_iterator_next(it, &item);
+        if (res == GST_ITERATOR_OK) {
+            GstElement *elem = GST_ELEMENT(g_value_get_object(&item));
+            if (elem != NULL &&
+                g_object_class_find_property(G_OBJECT_GET_CLASS(elem), "stats") != NULL) {
+                gboolean match = TRUE;
+                if (video_only) {
+                    GstElementFactory *factory = gst_element_get_factory(elem);
+                    const gchar *klass = factory ? gst_element_factory_get_klass(factory) : NULL;
+                    match = (klass != NULL && strstr(klass, "Sink") != NULL && strstr(klass, "Video") != NULL);
+                }
+                if (match) {
+                    found = GST_ELEMENT(gst_object_ref(elem));
+                }
+            }
+            g_value_unset(&item);
+        } else if (res == GST_ITERATOR_RESYNC && resyncs++ < 5) {
+            gst_iterator_resync(it);
+        } else {
+            break;
+        }
+    }
+    gst_iterator_free(it);
+    return found;
+}
+
+static GstElement *find_video_sink_element(GstElement *pipe) {
+    if (pipe == NULL || !GST_IS_BIN(pipe)) return NULL;
+
+    GstElement *overlay = gst_bin_get_by_interface(GST_BIN(pipe), GST_TYPE_VIDEO_OVERLAY);
+    if (overlay != NULL) {
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(overlay), "stats") != NULL) {
+            return overlay;
+        }
+        if (GST_IS_BIN(overlay)) {
+            GstElement *inner = find_sink_with_stats_in_bin(GST_BIN(overlay), FALSE);
+            if (inner != NULL) {
+                gst_object_unref(overlay);
+                return inner;
+            }
+        }
+    }
+
+    GstElement *video_sink = find_sink_with_stats_in_bin(GST_BIN(pipe), TRUE);
+    if (video_sink != NULL) {
+        if (overlay != NULL) gst_object_unref(overlay);
+        return video_sink;
+    }
+
+    if (overlay != NULL) {
+        return overlay;
+    }
+
+    return find_sink_with_stats_in_bin(GST_BIN(pipe), FALSE);
+}
+
+static void log_pipeline_latency(GstElement *pipe, uint32_t gen) {
+    if (pipe == NULL) return;
+    GstQuery *q = gst_query_new_latency();
+    if (gst_element_query(pipe, q)) {
+        gboolean live = FALSE;
+        GstClockTime min_lat = 0;
+        GstClockTime max_lat = GST_CLOCK_TIME_NONE;
+        gst_query_parse_latency(q, &live, &min_lat, &max_lat);
+
+        guint64 min_ms = GST_CLOCK_TIME_IS_VALID(min_lat) ? GST_TIME_AS_MSECONDS(min_lat) : 0;
+        gboolean has_max = GST_CLOCK_TIME_IS_VALID(max_lat);
+        guint64 max_ms = has_max ? GST_TIME_AS_MSECONDS(max_lat) : 0;
+
+        gboolean duplicate = (gen == last_latency_log_gen &&
+            live == last_latency_log_live &&
+            min_ms == last_latency_log_min_ms &&
+            has_max == last_latency_log_has_max &&
+            (!has_max || max_ms == last_latency_log_max_ms));
+
+        if (!duplicate) {
+            last_latency_log_gen = gen;
+            last_latency_log_live = live;
+            last_latency_log_min_ms = min_ms;
+            last_latency_log_has_max = has_max;
+            last_latency_log_max_ms = max_ms;
+
+            gchar *msg = has_max
+                ? g_strdup_printf("[LATENCY] live=%s | min=%" G_GUINT64_FORMAT "ms | max=%" G_GUINT64_FORMAT "ms",
+                    live ? "yes" : "no", min_ms, max_ms)
+                : g_strdup_printf("[LATENCY] live=%s | min=%" G_GUINT64_FORMAT "ms | max=unlimited",
+                    live ? "yes" : "no", min_ms);
+            LOGI("%s", msg);
+            notify_java_message(msg, FALSE);
+            g_free(msg);
+        }
+    }
+    gst_query_unref(q);
+}
+
+static void log_negotiated_video_and_decoders(GstElement *pipe, uint32_t gen) {
+    if (pipe == NULL || !GST_IS_BIN(pipe)) return;
+
+    /* 1. Negotiated video caps & concrete sink */
+    GstElement *sink = find_video_sink_element(pipe);
+    if (sink != NULL) {
+        GstElementFactory *sink_factory = gst_element_get_factory(sink);
+        const gchar *sink_name = sink_factory
+            ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(sink_factory))
+            : GST_OBJECT_NAME(sink);
+
+        GstPad *sink_pad = gst_element_get_static_pad(sink, "sink");
+        GstCaps *caps = sink_pad ? gst_pad_get_current_caps(sink_pad) : NULL;
+        if (caps != NULL && gst_caps_get_size(caps) > 0) {
+            const GstStructure *s = gst_caps_get_structure(caps, 0);
+            gint width = 0, height = 0;
+            gint fps_n = 0, fps_d = 1;
+            gst_structure_get_int(s, "width", &width);
+            gst_structure_get_int(s, "height", &height);
+            gboolean has_fps = gst_structure_get_fraction(s, "framerate", &fps_n, &fps_d);
+            const gchar *fmt = gst_structure_get_string(s, "format");
+
+            gchar fps_buf[32];
+            if (has_fps && fps_d > 0 && fps_n > 0) {
+                if ((fps_n % fps_d) == 0) {
+                    g_snprintf(fps_buf, sizeof(fps_buf), "%dfps", fps_n / fps_d);
+                } else {
+                    g_snprintf(fps_buf, sizeof(fps_buf), "%.2ffps", (double)fps_n / (double)fps_d);
+                }
+            } else {
+                g_snprintf(fps_buf, sizeof(fps_buf), "VFR");
+            }
+
+            const GstCapsFeatures *features = gst_caps_get_features(caps, 0);
+            gchar *feat_str = NULL;
+            if (features != NULL &&
+                !gst_caps_features_is_equal(features, GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY)) {
+                feat_str = gst_caps_features_to_string(features);
+            }
+
+            gchar *video_msg = NULL;
+            if (feat_str != NULL && strlen(feat_str) > 0) {
+                video_msg = g_strdup_printf("[VIDEO] %dx%d @ %s | format=%s (%s) | sink=%s",
+                    width, height, fps_buf, fmt ? fmt : "unknown", feat_str,
+                    sink_name ? sink_name : "unknown");
+            } else {
+                video_msg = g_strdup_printf("[VIDEO] %dx%d @ %s | format=%s | sink=%s",
+                    width, height, fps_buf, fmt ? fmt : "unknown",
+                    sink_name ? sink_name : "unknown");
+            }
+            LOGI("%s", video_msg);
+            notify_java_message(video_msg, FALSE);
+            g_free(video_msg);
+            if (feat_str != NULL) g_free(feat_str);
+        } else {
+            gchar *video_msg = g_strdup_printf("[VIDEO] sink=%s", sink_name ? sink_name : "unknown");
+            LOGI("%s", video_msg);
+            notify_java_message(video_msg, FALSE);
+            g_free(video_msg);
+        }
+        if (caps != NULL) gst_caps_unref(caps);
+        if (sink_pad != NULL) gst_object_unref(sink_pad);
+        gst_object_unref(sink);
+    }
+
+    /* 2. Active decoder(s) chosen by decodebin / pipeline */
+    GString *dec_list = g_string_new("");
+    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(pipe));
+    GValue item = G_VALUE_INIT;
+    int resyncs = 0;
+    while (TRUE) {
+        GstIteratorResult res = gst_iterator_next(it, &item);
+        if (res == GST_ITERATOR_OK) {
+            GstElement *elem = GST_ELEMENT(g_value_get_object(&item));
+            GstElementFactory *factory = elem ? gst_element_get_factory(elem) : NULL;
+            const gchar *klass = factory ? gst_element_factory_get_klass(factory) : NULL;
+            const gchar *fname = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : NULL;
+            if (klass != NULL && fname != NULL &&
+                strstr(klass, "Decoder") != NULL &&
+                strstr(klass, "Bin") == NULL) {
+                gboolean is_hw = g_str_has_prefix(fname, "amcviddec") ||
+                    g_str_has_prefix(fname, "amcvideo") ||
+                    g_str_has_prefix(fname, "amcauddec") ||
+                    (strstr(klass, "Hardware") != NULL);
+                if (dec_list->len > 0) {
+                    g_string_append(dec_list, ", ");
+                }
+                g_string_append_printf(dec_list, "%s (%s)", fname, is_hw ? "HW" : "SW");
+            }
+            g_value_unset(&item);
+        } else if (res == GST_ITERATOR_RESYNC && resyncs++ < 5) {
+            g_string_truncate(dec_list, 0);
+            gst_iterator_resync(it);
+        } else {
+            break;
+        }
+    }
+    gst_iterator_free(it);
+
+    gchar *dec_msg = (dec_list->len > 0)
+        ? g_strdup_printf("[DECODER] %s", dec_list->str)
+        : g_strdup("[DECODER] none (raw/uncompressed source)");
+    LOGI("%s", dec_msg);
+    notify_java_message(dec_msg, FALSE);
+    g_free(dec_msg);
+    g_string_free(dec_list, TRUE);
+
+    /* 3. Reported live pipeline latency */
+    log_pipeline_latency(pipe, gen);
+}
+
 static gboolean notify_first_frame_idle_cb(gpointer user_data) {
     uint32_t gen = (uint32_t)(uintptr_t)user_data;
     if (gen == __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE)) {
         LOGI("First video frame reached sink (gen=%u)", gen);
         notify_java_first_frame();
+
+        pthread_mutex_lock(&pipeline_mutex);
+        GstElement *pipe = (current_pipeline != NULL && active_pipeline_gen == gen)
+            ? GST_ELEMENT(gst_object_ref(current_pipeline))
+            : NULL;
+        pthread_mutex_unlock(&pipeline_mutex);
+
+        if (pipe != NULL) {
+            log_negotiated_video_and_decoders(pipe, gen);
+            gst_object_unref(pipe);
+        }
     }
     return G_SOURCE_REMOVE;
 }
@@ -206,6 +436,9 @@ static void configure_default_network_timeouts(GstElement *pipeline) {
             if (timeout_sec == 0) {
                 g_object_set(G_OBJECT(elem), "timeout", (guint)5, NULL);
                 LOGI("Applied default 5s connect timeout to tcpclientsrc");
+#ifdef GST_PLAYER_ONLY
+                notify_java_message("[NET] tcpclientsrc timeout not set -> applied default 5s", FALSE);
+#endif
             }
         }
         g_value_unset(&item);
@@ -372,6 +605,25 @@ static void eos_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     notify_java_message("End of stream reached (EOS)", FALSE);
     notify_java_state("NULL");
 }
+
+#ifdef GST_PLAYER_ONLY
+static void latency_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
+    if (is_stale_callback(user_data)) return;
+    uint32_t gen = (uint32_t)(uintptr_t)user_data;
+
+    pthread_mutex_lock(&pipeline_mutex);
+    GstElement *pipe = (current_pipeline != NULL && active_pipeline_gen == gen)
+        ? GST_ELEMENT(gst_object_ref(current_pipeline))
+        : NULL;
+    pthread_mutex_unlock(&pipeline_mutex);
+
+    if (pipe != NULL) {
+        gst_bin_recalculate_latency(GST_BIN(pipe));
+        log_pipeline_latency(pipe, gen);
+        gst_object_unref(pipe);
+    }
+}
+#endif
 
 /*
  * Worker thread routine running GLib GMainLoop
@@ -730,6 +982,9 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
             g_signal_connect(G_OBJECT(new_bus), "message::buffering", (GCallback)buffering_cb, (gpointer)(uintptr_t)gen);
             g_signal_connect(G_OBJECT(new_bus), "message::state-changed", (GCallback)state_changed_cb, (gpointer)(uintptr_t)gen);
             g_signal_connect(G_OBJECT(new_bus), "message::eos", (GCallback)eos_cb, (gpointer)(uintptr_t)gen);
+#ifdef GST_PLAYER_ONLY
+            g_signal_connect(G_OBJECT(new_bus), "message::latency", (GCallback)latency_cb, (gpointer)(uintptr_t)gen);
+#endif
         }
     }
 
@@ -835,6 +1090,68 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobj
 JNIEXPORT jstring JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeStartPipelineWithGen(JNIEnv *env, jobject thiz, jstring pipeline_desc, jlong gen) {
     return start_pipeline_internal(env, pipeline_desc, (uint32_t)gen, TRUE);
+}
+
+/*
+ * On-demand 1Hz live stats query (called ONLY while log tray is open -> zero overhead when closed).
+ * Returns "hasStats|rendered|dropped|posMs|width|height" or NULL if pipeline is inactive.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeGetLiveStats(JNIEnv *env, jobject thiz) {
+    pthread_mutex_lock(&pipeline_mutex);
+    GstElement *pipe = (current_pipeline != NULL && !active_start_in_progress)
+        ? GST_ELEMENT(gst_object_ref(current_pipeline))
+        : NULL;
+    pthread_mutex_unlock(&pipeline_mutex);
+
+    if (pipe == NULL) {
+        return NULL;
+    }
+
+    gint64 pos_ns = -1;
+    gint64 pos_ms = -1;
+    if (gst_element_query_position(pipe, GST_FORMAT_TIME, &pos_ns) && pos_ns >= 0) {
+        pos_ms = GST_TIME_AS_MSECONDS(pos_ns);
+    }
+
+    gboolean has_stats = FALSE;
+    guint64 rendered = 0;
+    guint64 dropped = 0;
+    gint width = 0;
+    gint height = 0;
+
+    GstElement *sink = find_video_sink_element(pipe);
+    if (sink != NULL) {
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "stats") != NULL) {
+            GstStructure *stats = NULL;
+            g_object_get(G_OBJECT(sink), "stats", &stats, NULL);
+            if (stats != NULL) {
+                has_stats = gst_structure_get_uint64(stats, "rendered", &rendered);
+                gst_structure_get_uint64(stats, "dropped", &dropped);
+                gst_structure_free(stats);
+            }
+        }
+
+        GstPad *sink_pad = gst_element_get_static_pad(sink, "sink");
+        if (sink_pad != NULL) {
+            GstCaps *caps = gst_pad_get_current_caps(sink_pad);
+            if (caps != NULL && gst_caps_get_size(caps) > 0) {
+                const GstStructure *s = gst_caps_get_structure(caps, 0);
+                gst_structure_get_int(s, "width", &width);
+                gst_structure_get_int(s, "height", &height);
+            }
+            if (caps != NULL) gst_caps_unref(caps);
+            gst_object_unref(sink_pad);
+        }
+        gst_object_unref(sink);
+    }
+
+    gst_object_unref(pipe);
+
+    gchar buf[128];
+    g_snprintf(buf, sizeof(buf), "%d|%" G_GUINT64_FORMAT "|%" G_GUINT64_FORMAT "|%" G_GINT64_FORMAT "|%d|%d",
+        has_stats ? 1 : 0, rendered, dropped, pos_ms, width, height);
+    return (*env)->NewStringUTF(env, buf);
 }
 #endif
 

@@ -17,6 +17,7 @@ object GStreamerBridge {
     private external fun nativeStopPipeline()
     private external fun nativeStartPipelineWithGen(pipelineDesc: String, gen: Long): String?
     private external fun nativeStopPipelineWithGen(gen: Long)
+    private external fun nativeGetLiveStats(): String?
 
     // Separate cached pool so a blocked network start (e.g., unreachable tcpclientsrc) never wedges stop/switch
     private val workerPool = Executors.newCachedThreadPool()
@@ -253,6 +254,21 @@ object GStreamerBridge {
                 } catch (t: Throwable) {
                     Log.e(TAG, "stopAndDetachSession failed", t)
                 }
+            }
+        }
+    }
+
+    fun getLiveStats(sessionId: Long, onResult: (String?) -> Unit) {
+        if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized) return
+        workerPool.execute {
+            if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized) return@execute
+            try {
+                val stats = nativeGetLiveStats()
+                if (isSessionActive(sessionId)) {
+                    onResult(stats)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "nativeGetLiveStats failed", t)
             }
         }
     }
