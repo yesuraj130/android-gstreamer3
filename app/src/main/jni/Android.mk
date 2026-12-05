@@ -39,9 +39,9 @@ endif
 GSTREAMER_NDK_BUILD_PATH := $(GSTREAMER_ROOT)/share/gst-android/ndk-build
 include $(GSTREAMER_NDK_BUILD_PATH)/plugins.mk
 
-# Full GStreamer plugin set (skipping camerabin, and skipping app in player mode)
+# Full GStreamer plugin set (skipping camerabin, broken GStreamer 1.28 lcevcdecoder, and app in player mode)
 ifeq ($(APP_MODE),player)
-GSTREAMER_PLUGINS := $(filter-out app camerabin, \
+GSTREAMER_PLUGINS := $(filter-out app camerabin lcevcdecoder lcevcdec lcevcencoder, \
     $(GSTREAMER_PLUGINS_CORE) \
     $(GSTREAMER_PLUGINS_PLAYBACK) \
     $(GSTREAMER_PLUGINS_CODECS) \
@@ -73,7 +73,7 @@ GSTREAMER_PLUGINS := $(filter-out app camerabin, \
 
 GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0
 else
-GSTREAMER_PLUGINS := $(filter-out camerabin, \
+GSTREAMER_PLUGINS := $(filter-out camerabin lcevcdecoder lcevcdec lcevcencoder, \
     $(GSTREAMER_PLUGINS_CORE) \
     $(GSTREAMER_PLUGINS_PLAYBACK) \
     $(GSTREAMER_PLUGINS_CODECS) \
