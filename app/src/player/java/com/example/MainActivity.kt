@@ -26,12 +26,20 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "gst_player_pipelines"
         private const val KEY_PREFIX = "pipeline_"
         private const val ROW_COUNT = 5
+
+        private val DEFAULT_PIPELINES = arrayOf(
+            "videotestsrc is-live=true ! video/x-raw,format=RGBA,width=1280,height=720,framerate=30/1 ! videoconvert ! autovideosink sync=false",
+            "rtspsrc location=rtsp://rtspstream.com/pattern protocols=tcp latency=0 buffer-mode=none drop-on-latency=true ! rtph264depay ! h264parse ! decodebin ! videoconvert ! autovideosink sync=false",
+            "rtspsrc location=rtsp://127.0.0.1:8554/live protocols=udp latency=0 buffer-mode=none drop-on-latency=true ! rtph264depay ! h264parse ! decodebin ! glimagesink sync=false",
+            "playbin uri=http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+            "videotestsrc is-live=true pattern=ball ! video/x-raw,format=I420,width=1280,height=720,framerate=60/1 ! videoflip method=horizontal-flip ! glimagesink sync=false"
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        enableExtendOverNotch()
+        CrashGuard.install(this)
         GStreamerBridge.initAsync(this)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -74,7 +82,8 @@ class MainActivity : Activity() {
                 setHorizontallyScrolling(false)
                 gravity = Gravity.TOP or Gravity.START
                 hint = "Pipeline ${index + 1}"
-                setText(prefs.getString("$KEY_PREFIX$index", "") ?: "")
+                val saved = prefs.getString("$KEY_PREFIX$index", null)
+                setText(if (saved.isNullOrBlank()) DEFAULT_PIPELINES[index] else saved)
                 background = createInputBackground(density)
                 setPadding(pad * 2, pad, pad * 2, pad)
                 isFocusable = true
@@ -102,14 +111,27 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams.MATCH_PARENT
                 )
                 setOnClickListener {
-                    val pipeline = editText.text.toString().trim()
-                    prefs.edit().putString("$KEY_PREFIX$index", pipeline).apply()
+                    try {
+                        val pipeline = editText.text.toString()
+                            .replace("\r", " ")
+                            .replace("\n", " ")
+                            .trim()
+                        prefs.edit().putString("$KEY_PREFIX$index", pipeline).apply()
 
-                    if (pipeline.isNotEmpty()) {
-                        val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                            putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
+                        if (pipeline.isEmpty()) {
+                            CrashGuard.showErrorDialog(
+                                this@MainActivity,
+                                "Empty Pipeline",
+                                "Please enter a GStreamer pipeline before pressing Start."
+                            )
+                        } else {
+                            val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                                putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
+                            }
+                            startActivity(intent)
                         }
-                        startActivity(intent)
+                    } catch (t: Throwable) {
+                        CrashGuard.showErrorDialog(this@MainActivity, "Start Error", t)
                     }
                 }
             }
@@ -141,25 +163,40 @@ class MainActivity : Activity() {
         }
 
         setContentView(root)
+        enableExtendOverNotch()
         startButtons[0]?.requestFocus()
+        CrashGuard.consumePendingCrash(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CrashGuard.setActiveActivity(this)
+    }
+
+    override fun onPause() {
+        CrashGuard.setActiveActivity(null)
+        super.onPause()
     }
 
     @Suppress("DEPRECATION")
     private fun enableExtendOverNotch() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-        } else {
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+            } else {
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    )
+            }
+        } catch (_: Throwable) {
         }
     }
 

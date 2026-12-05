@@ -29,12 +29,14 @@ object GStreamerBridge {
     @Volatile
     private var cachedSurface: Surface? = null
 
+    @Volatile
+    var onError: ((String) -> Unit)? = null
+
     @JvmStatic
     fun onNativeMessage(message: String, isError: Boolean) {
         if (isError) {
             Log.e(TAG, message)
-        } else {
-            Log.d(TAG, message)
+            onError?.invoke(message)
         }
     }
 

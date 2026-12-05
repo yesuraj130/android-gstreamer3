@@ -35,8 +35,13 @@ static ANativeWindow *current_native_window = NULL;
 static GstElement *current_pipeline = NULL;
 static GstBus *current_bus = NULL;
 
+#ifdef GST_PLAYER_ONLY
+/* Zero-overhead player mode: disable verbose GStreamer debug logging on hot streaming threads */
+static GstDebugLevel current_debug_level = GST_LEVEL_NONE;
+#else
 /* Debug level state (default: GST_LEVEL_DEBUG = 5 for verbose logging) */
 static GstDebugLevel current_debug_level = GST_LEVEL_DEBUG;
+#endif
 
 /* Dedicated GLib worker thread & event loop */
 static pthread_t gst_worker_thread;
@@ -94,6 +99,7 @@ static void notify_java_state(const char *state_name) {
     (*env)->DeleteLocalRef(env, jstate);
 }
 
+#ifndef GST_PLAYER_ONLY
 /*
  * GStreamer native debug log function -> routes GStreamer internal diagnostics directly to UI terminal
  */
@@ -117,6 +123,7 @@ static void gst_native_log_handler(GstDebugCategory *category, GstDebugLevel lev
         }
     }
 }
+#endif
 
 /*
  * Bus sync handler to capture 'prepare-window-handle' messages
@@ -156,6 +163,7 @@ static void error_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (debug_info) g_free(debug_info);
 }
 
+#ifndef GST_PLAYER_ONLY
 static void warning_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     GError *err = NULL;
     gchar *debug_info = NULL;
@@ -190,6 +198,7 @@ static void buffering_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     notify_java_message(msg_str, FALSE);
     g_free(msg_str);
 }
+#endif
 
 static void state_changed_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     pthread_mutex_lock(&pipeline_mutex);
@@ -281,10 +290,14 @@ Java_com_example_gstreamer_GStreamerBridge_nativeCheckGStreamerInit(JNIEnv *env,
         return JNI_FALSE;
     }
     
+#ifndef GST_PLAYER_ONLY
     /* Enable GStreamer native debug log routing to UI terminal */
     gst_debug_remove_log_function(NULL);
     gst_debug_add_log_function((GstLogFunction)gst_native_log_handler, NULL, NULL);
     gst_debug_set_default_threshold(current_debug_level);
+#else
+    gst_debug_set_default_threshold(GST_LEVEL_NONE);
+#endif
 
     ensure_worker_thread();
     return is_initialized ? JNI_TRUE : JNI_FALSE;
@@ -434,9 +447,11 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobj
             g_source_unref(bus_source);
 
             g_signal_connect(G_OBJECT(current_bus), "message::error", (GCallback)error_cb, NULL);
+#ifndef GST_PLAYER_ONLY
             g_signal_connect(G_OBJECT(current_bus), "message::warning", (GCallback)warning_cb, NULL);
             g_signal_connect(G_OBJECT(current_bus), "message::info", (GCallback)info_cb, NULL);
             g_signal_connect(G_OBJECT(current_bus), "message::buffering", (GCallback)buffering_cb, NULL);
+#endif
             g_signal_connect(G_OBJECT(current_bus), "message::state-changed", (GCallback)state_changed_cb, NULL);
             g_signal_connect(G_OBJECT(current_bus), "message::eos", (GCallback)eos_cb, NULL);
         }
