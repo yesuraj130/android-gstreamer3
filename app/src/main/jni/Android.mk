@@ -57,6 +57,7 @@ GSTREAMER_PLUGINS := \
     rtpmanager \
     udp \
     tcp \
+    gdp \
     soup \
     androidmedia \
     videofilter \
@@ -81,6 +82,7 @@ GSTREAMER_PLUGINS := \
     rtpmanager \
     udp \
     tcp \
+    gdp \
     soup \
     androidmedia \
     videofilter \
