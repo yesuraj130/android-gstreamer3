@@ -105,41 +105,41 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Decode Debug Keystore for APK Signing
+      - name: Generate Temporary Release Keystore for APK Signing
         run: |
-          if [ -f "debug.keystore.base64" ]; then
-            echo "Decoding debug.keystore from base64..."
-            base64 -d debug.keystore.base64 > debug.keystore
-          elif [ ! -f "debug.keystore" ]; then
-            echo "Generating new debug.keystore..."
-            keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -f "my-upload-key.jks" ]; then
+            echo "Generating temporary my-upload-key.jks..."
+            keytool -genkeypair -v -keystore my-upload-key.jks -storepass android -alias upload -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=GStreamer Release,O=Android,C=US"
           fi
-          ls -la debug.keystore
+          ls -la my-upload-key.jks
 
-      - name: Build Debug APKs per ABI (arm64-v8a & armeabi-v7a)
+      - name: Build Release APKs per ABI (arm64-v8a & armeabi-v7a)
+        env:
+          STORE_PASSWORD: android
+          KEY_PASSWORD: android
         run: |
           mkdir -p dist
 
-          echo "Building 64-bit APK (arm64-v8a)..."
-          ./gradlew assembleDebug --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PtargetAbi=arm64-v8a
-          cp app/build/outputs/apk/debug/app-debug.apk dist/gstreamer-app-arm64-v8a-debug.apk
+          echo "Building 64-bit Release APK (arm64-v8a)..."
+          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PtargetAbi=arm64-v8a
+          cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-app-arm64-v8a-release.apk
 
-          echo "Building 32-bit APK (armeabi-v7a)..."
-          ./gradlew assembleDebug --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PtargetAbi=armeabi-v7a
-          cp app/build/outputs/apk/debug/app-debug.apk dist/gstreamer-app-armeabi-v7a-debug.apk
+          echo "Building 32-bit Release APK (armeabi-v7a)..."
+          ./gradlew assembleRelease --stacktrace -PgstAndroidRoot="$GSTREAMER_ROOT_ANDROID" -PtargetAbi=armeabi-v7a
+          cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-app-armeabi-v7a-release.apk
 
           ls -lh dist/
 
-      - name: Upload 64-bit Debug APK Artifact (arm64-v8a)
+      - name: Upload 64-bit Release APK Artifact (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: gstreamer-app-arm64-v8a-debug
-          path: dist/gstreamer-app-arm64-v8a-debug.apk
+          name: gstreamer-app-arm64-v8a-release
+          path: dist/gstreamer-app-arm64-v8a-release.apk
           retention-days: 14
 
-      - name: Upload 32-bit Debug APK Artifact (armeabi-v7a)
+      - name: Upload 32-bit Release APK Artifact (armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:
-          name: gstreamer-app-armeabi-v7a-debug
-          path: dist/gstreamer-app-armeabi-v7a-debug.apk
+          name: gstreamer-app-armeabi-v7a-release
+          path: dist/gstreamer-app-armeabi-v7a-release.apk
           retention-days: 14
