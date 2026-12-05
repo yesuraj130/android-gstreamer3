@@ -12,10 +12,12 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve line number information for readable stack traces.
+-keepattributes SourceFile,LineNumberTable
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep GStreamer Java bridge classes, generated androidmedia helpers, and JNI callbacks.
+-keep class org.freedesktop.gstreamer.** { *; }
+-keep class com.example.gstreamer.GStreamerBridge { *; }
+-keepclassmembers class * {
+    native <methods>;
+}
