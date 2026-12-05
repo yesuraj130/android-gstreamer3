@@ -32,17 +32,27 @@ object GStreamerBridge {
     @Volatile
     var onError: ((String) -> Unit)? = null
 
+    @Volatile
+    var onStateChanged: ((String) -> Unit)? = null
+
+    @Volatile
+    var onEos: (() -> Unit)? = null
+
     @JvmStatic
     fun onNativeMessage(message: String, isError: Boolean) {
         if (isError) {
             Log.e(TAG, message)
             onError?.invoke(message)
+        } else if (message.contains("EOS")) {
+            Log.i(TAG, message)
+            onEos?.invoke()
         }
     }
 
     @JvmStatic
     fun onNativeStateChanged(stateName: String) {
         Log.i(TAG, "Pipeline state: $stateName")
+        onStateChanged?.invoke(stateName)
     }
 
     private fun ensureInitialized(context: Context): String? {

@@ -70,7 +70,7 @@ object CrashGuard {
         activeActivityRef = if (activity != null) WeakReference(activity) else null
     }
 
-    fun consumePendingCrash(activity: Activity) {
+    fun consumePendingCrash(activity: Activity): Boolean {
         val fromIntent = activity.intent?.getStringExtra(EXTRA_CRASH_REPORT)
         if (!fromIntent.isNullOrBlank()) {
             activity.intent?.removeExtra(EXTRA_CRASH_REPORT)
@@ -85,7 +85,9 @@ object CrashGuard {
         val report = fromIntent?.takeIf { it.isNotBlank() } ?: fromPrefs?.takeIf { it.isNotBlank() }
         if (report != null) {
             showErrorDialog(activity, "App Error", report)
+            return true
         }
+        return false
     }
 
     fun showErrorDialog(

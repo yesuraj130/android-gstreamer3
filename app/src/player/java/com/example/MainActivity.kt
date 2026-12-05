@@ -25,6 +25,7 @@ class MainActivity : Activity() {
     companion object {
         private const val PREFS_NAME = "gst_player_pipelines"
         private const val KEY_PREFIX = "pipeline_"
+        private const val KEY_LAST_PLAYED = "last_played_pipeline"
         private const val ROW_COUNT = 5
 
         private val DEFAULT_PIPELINES = arrayOf(
@@ -125,10 +126,8 @@ class MainActivity : Activity() {
                                 "Please enter a GStreamer pipeline before pressing Start."
                             )
                         } else {
-                            val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                                putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
-                            }
-                            startActivity(intent)
+                            prefs.edit().putString(KEY_LAST_PLAYED, pipeline).apply()
+                            launchPlayer(pipeline)
                         }
                     } catch (t: Throwable) {
                         CrashGuard.showErrorDialog(this@MainActivity, "Start Error", t)
@@ -165,7 +164,25 @@ class MainActivity : Activity() {
         setContentView(root)
         enableExtendOverNotch()
         startButtons[0]?.requestFocus()
-        CrashGuard.consumePendingCrash(this)
+        val hasPendingCrash = CrashGuard.consumePendingCrash(this)
+
+        if (!hasPendingCrash && savedInstanceState == null) {
+            val lastPlayed = prefs.getString(KEY_LAST_PLAYED, null)?.trim()
+            if (!lastPlayed.isNullOrEmpty()) {
+                try {
+                    launchPlayer(lastPlayed)
+                } catch (t: Throwable) {
+                    CrashGuard.showErrorDialog(this, "Auto-Start Error", t)
+                }
+            }
+        }
+    }
+
+    private fun launchPlayer(pipeline: String) {
+        val intent = Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
+        }
+        startActivity(intent)
     }
 
     override fun onResume() {
