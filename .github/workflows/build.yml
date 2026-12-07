@@ -19,7 +19,7 @@ jobs:
 
     env:
       GST_VERSION: ${{ github.event.inputs.gst_version || '1.28.9' }}
-      NDK_VERSION: '25.2.9519653'
+      NDK_VERSION: '29.0.14206865'
 
     steps:
       - name: Checkout Code

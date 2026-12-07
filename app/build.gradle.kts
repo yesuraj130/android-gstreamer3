@@ -16,7 +16,7 @@ if (!isPlayerOnly) {
 android {
   namespace = "com.example"
   compileSdk = 36
-  ndkVersion = "25.2.9519653" // Android NDK r25c (official GStreamer toolchain)
+  ndkVersion = "29.0.14206865" // Android NDK r29 (matches GStreamer 1.28.9 toolchain)
 
   val gstRoot = System.getenv("GSTREAMER_ROOT_ANDROID")
     ?: (project.findProperty("gstAndroidRoot") as? String)
