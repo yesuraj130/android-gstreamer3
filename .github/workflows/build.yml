@@ -10,7 +10,7 @@ on:
       gst_version:
         description: 'GStreamer Version'
         required: true
-        default: '1.28.0'
+        default: '1.28.9'
 
 jobs:
   build:
@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      GST_VERSION: ${{ github.event.inputs.gst_version || '1.28.0' }}
+      GST_VERSION: ${{ github.event.inputs.gst_version || '1.28.9' }}
       NDK_VERSION: '25.2.9519653'
 
     steps:
