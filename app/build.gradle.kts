@@ -17,13 +17,15 @@ val minSdkOverride = providers.gradleProperty("minSdk").orNull?.trim()?.toIntOrN
 val ndkVersionOverride = providers.gradleProperty("ndkVersion").orNull?.trim()?.takeIf { it.isNotEmpty() }
   ?: "29.0.14206865"
 
+val gstRoot = System.getenv("GSTREAMER_ROOT_ANDROID")
+  ?: (project.findProperty("gstAndroidRoot") as? String)
+val hasGstNativeBuild = !gstRoot.isNullOrEmpty() && file(gstRoot).exists() && file("src/main/jni/Android.mk").exists()
+
 android {
   namespace = "com.example"
   compileSdk = 36
   ndkVersion = ndkVersionOverride // Default: Android NDK r29 (matches GStreamer 1.28.9 toolchain)
 
-  val gstRoot = System.getenv("GSTREAMER_ROOT_ANDROID")
-    ?: (project.findProperty("gstAndroidRoot") as? String)
   val targetAbi = providers.gradleProperty("targetAbi").orNull?.trim()
   val enabledAbis = if (!targetAbi.isNullOrEmpty()) listOf(targetAbi) else listOf("armeabi-v7a", "arm64-v8a")
 
@@ -69,7 +71,7 @@ android {
     }
   }
 
-  if (!gstRoot.isNullOrEmpty() && file(gstRoot).exists() && file("src/main/jni/Android.mk").exists()) {
+  if (hasGstNativeBuild) {
     externalNativeBuild {
       ndkBuild {
         path = file("src/main/jni/Android.mk")
@@ -205,5 +207,14 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     // "ksp"(libs.androidx.room.compiler)
     // "ksp"(libs.moshi.kotlin.codegen)
+  }
+}
+
+if (hasGstNativeBuild) {
+  tasks.matching { it.name == "compileDebugJavaWithJavac" || it.name == "compileDebugKotlin" }.configureEach {
+    dependsOn("externalNativeBuildDebug")
+  }
+  tasks.matching { it.name == "compileReleaseJavaWithJavac" || it.name == "compileReleaseKotlin" }.configureEach {
+    dependsOn("externalNativeBuildRelease")
   }
 }
