@@ -13,10 +13,14 @@ if (!isPlayerOnly) {
   apply(plugin = "org.jetbrains.kotlin.plugin.compose")
 }
 
+val minSdkOverride = providers.gradleProperty("minSdk").orNull?.trim()?.toIntOrNull() ?: 26
+val ndkVersionOverride = providers.gradleProperty("ndkVersion").orNull?.trim()?.takeIf { it.isNotEmpty() }
+  ?: "29.0.14206865"
+
 android {
   namespace = "com.example"
   compileSdk = 36
-  ndkVersion = "29.0.14206865" // Android NDK r29 (matches GStreamer 1.28.9 toolchain)
+  ndkVersion = ndkVersionOverride // Default: Android NDK r29 (matches GStreamer 1.28.9 toolchain)
 
   val gstRoot = System.getenv("GSTREAMER_ROOT_ANDROID")
     ?: (project.findProperty("gstAndroidRoot") as? String)
@@ -25,7 +29,7 @@ android {
 
   defaultConfig {
     applicationId = if (isPlayerOnly) "com.hjm.gstreamer.player" else "com.hjm.gstreamer.full"
-    minSdk = 23
+    minSdk = minSdkOverride
     targetSdk = 35
     versionCode = 1
     versionName = "1.0"
@@ -44,7 +48,9 @@ android {
             "GSTREAMER_JAVA_SRC_DIR=${if (isPlayerOnly) "src/player/java" else "src/main/java"}",
             "GSTREAMER_ROOT_ANDROID=$gstRoot",
             "GSTREAMER_ASSETS_DIR=src/main/assets",
-            "APP_MODE=$appMode"
+            "APP_MODE=$appMode",
+            "APP_PLATFORM=android-$minSdkOverride",
+            "TARGET_API=$minSdkOverride"
           )
           abiFilters.addAll(enabledAbis)
           targets.add("tutorial-1")

@@ -89,6 +89,10 @@ GSTREAMER_PLUGINS := $(filter-out app camerabin, \
     openh264 \
     libav)
 
+ifeq ($(TARGET_API),23)
+GSTREAMER_PLUGINS := $(filter-out vulkan aaudio, $(GSTREAMER_PLUGINS))
+endif
+
 GSTREAMER_EXTRA_DEPS := gstreamer-video-1.0
 else
 GSTREAMER_PLUGINS := $(filter-out camerabin, \
