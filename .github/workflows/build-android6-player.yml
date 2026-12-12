@@ -127,6 +127,32 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist/gstreamer-player-android6-armeabi-v7a-release.apk
           ls -lh dist/
 
+      - name: Verify APK contains GStreamer helper classes and native libs
+        run: |
+          python3 - <<'PY'
+          import sys, zipfile
+
+          apk_path = "dist/gstreamer-player-android6-armeabi-v7a-release.apk"
+          abi = "armeabi-v7a"
+          required_libs = [f"lib/{abi}/libgstreamer_android.so", f"lib/{abi}/libtutorial-1.so"]
+          required_classes = [
+              b"Lorg/freedesktop/gstreamer/GStreamer;",
+              b"Lorg/freedesktop/gstreamer/androidmedia/GstAmcOnFrameAvailableListener;",
+          ]
+
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              names = set(zf.namelist())
+              for lib in required_libs:
+                  if lib not in names:
+                      sys.exit(f"ERROR: {apk_path} missing {lib}")
+              dex_bytes = b"".join(zf.read(n) for n in names if n.startswith("classes") and n.endswith(".dex"))
+              for cls in required_classes:
+                  if cls not in dex_bytes:
+                      sys.exit(f"ERROR: {apk_path} missing class {cls.decode()} in classes*.dex")
+
+          print(f"OK: {apk_path} verified ({abi} .so libs + GStreamer & GstAmcOnFrameAvailableListener classes present)")
+          PY
+
       - name: Upload Gstreamer Player Android 6 Release APK (armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:

@@ -29,11 +29,11 @@ class MainActivity : Activity() {
         private const val ROW_COUNT = 5
 
         private val DEFAULT_PIPELINES = arrayOf(
-            "rtspsrc location=rtsp://admin:cctv1234@192.168.0.104:554/1 latency=0 buffer-mode=auto ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false force-aspect-ratio=false",
-            "rtspsrc location=\"rtsp://192.168.0.107:8552/live\" latency=0 buffer-mode=none drop-on-latency=true ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false force-aspect-ratio=false",
-            "tcpclientsrc host=192.168.0.107 port=5002 ! gdpdepay ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false force-aspect-ratio=false",
+            "rtspsrc location=rtsp://admin:cctv1234@192.168.0.104:554/1 latency=0 buffer-mode=none drop-on-latency=true do-retransmission=false ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false qos=false force-aspect-ratio=false",
+            "rtspsrc location=\"rtsp://192.168.0.107:8552/live\" latency=0 buffer-mode=none drop-on-latency=true do-retransmission=false ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false qos=false force-aspect-ratio=false",
+            "tcpclientsrc host=192.168.0.107 port=5002 ! gdpdepay ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false qos=false force-aspect-ratio=false",
             "videotestsrc is-live=true ! video/x-raw,format=RGBA,width=1280,height=720,framerate=30/1 ! videoconvert ! autovideosink sync=false",
-            "rtspsrc location=rtsp://stream.strba.sk:1935/strba/VYHLAD_JAZERO.stream protocols=tcp latency=0 buffer-mode=none drop-on-latency=true ! rtph264depay ! h264parse ! decodebin ! glimagesink sync=false"
+            "rtspsrc location=rtsp://stream.strba.sk:1935/strba/VYHLAD_JAZERO.stream protocols=tcp latency=0 buffer-mode=none drop-on-latency=true do-retransmission=false ! rtph264depay ! h264parse ! decodebin ! glimagesink sync=false qos=false"
         )
     }
 

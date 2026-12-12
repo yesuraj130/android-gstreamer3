@@ -53,7 +53,6 @@ GSTREAMER_PLUGINS := $(filter-out app camerabin, \
     isomp4 \
     matroska \
     mpegtsdemux \
-    mpegtsmux \
     avi \
     flv \
     ogg \
@@ -77,16 +76,9 @@ GSTREAMER_PLUGINS := $(filter-out app camerabin, \
     videocrop \
     videobox \
     deinterlace \
-    alpha \
-    equalizer \
-    audiofx \
-    coloreffects \
-    effectv \
     goom \
     goom2k1 \
     audiovisualizers \
-    x264 \
-    openh264 \
     libav)
 
 ifeq ($(TARGET_API),23)

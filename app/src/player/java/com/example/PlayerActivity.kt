@@ -4,8 +4,10 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -110,6 +112,7 @@ class PlayerActivity : Activity() {
     private var dragActive = false
     private var velocityTracker: VelocityTracker? = null
     private var trayHeightAnimator: ValueAnimator? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private val hideOverlayRunnable = Runnable {
         if (!isClosing && hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled && !userTrayExpanded) {
@@ -1005,10 +1008,43 @@ class PlayerActivity : Activity() {
         mainHandler.removeCallbacks(reconnectTickRunnable)
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) return
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wifiLock ?: wm.createWifiLock(mode, "GStreamerPlayer:LowLatency").apply {
+                setReferenceCounted(false)
+                wifiLock = this
+            }
+            if (!lock.isHeld) {
+                lock.acquire()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.let { lock ->
+                if (lock.isHeld) {
+                    lock.release()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun closeSessionOnce() {
         if (isClosing) return
         isClosing = true
         cancelPendingTimers()
+        releaseWifiLock()
         velocityTracker?.recycle()
         velocityTracker = null
         try {
@@ -1020,11 +1056,13 @@ class PlayerActivity : Activity() {
     override fun onResume() {
         super.onResume()
         CrashGuard.setActiveActivity(this)
+        acquireWifiLock()
         syncLiveStatsVisibilityAndPolling()
     }
 
     override fun onPause() {
         CrashGuard.setActiveActivity(null)
+        releaseWifiLock()
         stopLiveStatsPolling()
         if (isFinishing) {
             closeSessionOnce()
