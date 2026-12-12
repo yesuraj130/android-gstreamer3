@@ -25,7 +25,7 @@ android {
 
   defaultConfig {
     applicationId = if (isPlayerOnly) "com.hjm.gstreamer.player" else "com.hjm.gstreamer.full"
-    minSdk = 26
+    minSdk = 23
     targetSdk = 35
     versionCode = 1
     versionName = "1.0"
