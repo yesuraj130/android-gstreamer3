@@ -30,6 +30,7 @@ class MainActivity : Activity() {
         private const val KEY_PREFIX = "pipeline_"
         private const val KEY_LAST_PLAYED = "last_played_pipeline"
         internal const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
+        internal const val KEY_LAST_BOOT_STATUS = "last_boot_status"
         private const val ROW_COUNT = 5
 
         private val DEFAULT_PIPELINES = arrayOf(
@@ -224,11 +225,15 @@ class MainActivity : Activity() {
             checkBox.text = "Auto-start on TV boot"
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(this)) {
-            checkBox.text = "Auto-start on TV boot (Needs 'Display over other apps' permission)"
+        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(this)) {
+            "Auto-start on TV boot (Needs 'Display over other apps' permission)"
         } else {
-            checkBox.text = "Auto-start on TV boot (Ready)"
+            "Auto-start on TV boot (Ready)"
         }
+        val lastBoot = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_BOOT_STATUS, null)
+            ?.trim()
+        checkBox.text = if (!lastBoot.isNullOrEmpty()) "$base | $lastBoot" else base
     }
 
     private fun ensureOverlayPermissionIfNeeded() {
