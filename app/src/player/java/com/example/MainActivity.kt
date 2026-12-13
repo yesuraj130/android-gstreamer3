@@ -8,14 +8,17 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import com.example.gstreamer.GStreamerBridge
@@ -23,9 +26,10 @@ import com.example.gstreamer.GStreamerBridge
 class MainActivity : Activity() {
 
     companion object {
-        private const val PREFS_NAME = "gst_player_pipelines"
+        internal const val PREFS_NAME = "gst_player_pipelines"
         private const val KEY_PREFIX = "pipeline_"
         private const val KEY_LAST_PLAYED = "last_played_pipeline"
+        internal const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         private const val ROW_COUNT = 5
 
         private val DEFAULT_PIPELINES = arrayOf(
@@ -36,6 +40,8 @@ class MainActivity : Activity() {
             "rtspsrc location=rtsp://stream.strba.sk:1935/strba/VYHLAD_JAZERO.stream protocols=tcp latency=0 buffer-mode=none drop-on-latency=true do-retransmission=false ! rtph264depay ! h264parse ! decodebin ! glimagesink sync=false qos=false"
         )
     }
+
+    private var autoStartCheckBox: CheckBox? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,7 +149,31 @@ class MainActivity : Activity() {
             root.addView(row)
         }
 
-        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows
+        val bootCheckBox = CheckBox(this).apply {
+            id = View.generateViewId()
+            isChecked = prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false)
+            isFocusable = true
+            background = createInputBackground(density)
+            setPadding(pad * 2, pad, pad * 2, pad)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = pad / 2
+            }
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.edit().putBoolean(KEY_AUTO_START_ON_BOOT, isChecked).apply()
+                updateAutoStartLabel(this, isChecked)
+                if (isChecked) {
+                    ensureOverlayPermissionIfNeeded()
+                }
+            }
+        }
+        autoStartCheckBox = bootCheckBox
+        updateAutoStartLabel(bootCheckBox, bootCheckBox.isChecked)
+        root.addView(bootCheckBox)
+
+        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows and boot toggle
         for (i in 0 until ROW_COUNT) {
             val btn = startButtons[i] ?: continue
             val edt = editTexts[i] ?: continue
@@ -158,8 +188,12 @@ class MainActivity : Activity() {
             if (i < ROW_COUNT - 1) {
                 btn.nextFocusDownId = startButtons[i + 1]!!.id
                 edt.nextFocusDownId = editTexts[i + 1]!!.id
+            } else {
+                btn.nextFocusDownId = bootCheckBox.id
+                edt.nextFocusDownId = bootCheckBox.id
             }
         }
+        bootCheckBox.nextFocusUpId = startButtons[ROW_COUNT - 1]!!.id
 
         setContentView(root)
         enableExtendOverNotch()
@@ -185,9 +219,48 @@ class MainActivity : Activity() {
         startActivity(intent)
     }
 
+    private fun updateAutoStartLabel(checkBox: CheckBox, enabled: Boolean) {
+        if (!enabled) {
+            checkBox.text = "Auto-start on TV boot"
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(this)) {
+            checkBox.text = "Auto-start on TV boot (Needs 'Display over other apps' permission)"
+        } else {
+            checkBox.text = "Auto-start on TV boot (Ready)"
+        }
+    }
+
+    private fun ensureOverlayPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (Settings.canDrawOverlays(this)) return
+
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            if (intent.resolveActivity(packageManager) != null) {
+                startActivity(intent)
+                return
+            }
+        } catch (_: Throwable) {
+        }
+
+        CrashGuard.showErrorDialog(
+            this,
+            "Enable Display Over Other Apps",
+            "Android 10+ requires 'Display over other apps' permission to auto-start on TV boot.\n\n" +
+                "Open TV Settings -> Apps -> Special app access -> Display over other apps -> enable Gstreamer Player.\n\n" +
+                "If your TV hides that menu, grant it once via ADB:\n" +
+                "adb shell appops set $packageName SYSTEM_ALERT_WINDOW allow"
+        )
+    }
+
     override fun onResume() {
         super.onResume()
         CrashGuard.setActiveActivity(this)
+        autoStartCheckBox?.let { updateAutoStartLabel(it, it.isChecked) }
     }
 
     override fun onPause() {
