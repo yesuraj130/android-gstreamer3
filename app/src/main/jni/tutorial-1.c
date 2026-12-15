@@ -18,9 +18,93 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-/* Dedicated mutexes to prevent any lock recursion or self-deadlocks */
-static pthread_mutex_t pipeline_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t window_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define MAX_PLAYER_SLOTS 2
+
+typedef struct {
+    pthread_mutex_t pipeline_mutex;
+    pthread_mutex_t window_mutex;
+    ANativeWindow *current_native_window;
+    GstElement *current_pipeline;
+    GstBus *current_bus;
+    GSource *current_bus_source;
+    uint32_t latest_pipeline_gen;
+    volatile uint32_t active_pipeline_gen;
+    gboolean active_start_in_progress;
+    volatile gint first_frame_sent;
+#ifdef GST_PLAYER_ONLY
+    uint32_t last_latency_log_gen;
+    gboolean last_latency_log_live;
+    guint64 last_latency_log_min_ms;
+    guint64 last_latency_log_max_ms;
+    gboolean last_latency_log_has_max;
+#endif
+} PlayerSlot;
+
+/* Dedicated per-slot mutexes & pipeline/window state to prevent lock recursion and allow 2 concurrent slots */
+static PlayerSlot player_slots[MAX_PLAYER_SLOTS] = {
+    {
+        .pipeline_mutex = PTHREAD_MUTEX_INITIALIZER,
+        .window_mutex = PTHREAD_MUTEX_INITIALIZER,
+        .current_native_window = NULL,
+        .current_pipeline = NULL,
+        .current_bus = NULL,
+        .current_bus_source = NULL,
+        .latest_pipeline_gen = 0,
+        .active_pipeline_gen = 0,
+        .active_start_in_progress = FALSE,
+        .first_frame_sent = 0
+#ifdef GST_PLAYER_ONLY
+        , .last_latency_log_gen = 0
+        , .last_latency_log_live = FALSE
+        , .last_latency_log_min_ms = 0
+        , .last_latency_log_max_ms = G_MAXUINT64
+        , .last_latency_log_has_max = FALSE
+#endif
+    },
+    {
+        .pipeline_mutex = PTHREAD_MUTEX_INITIALIZER,
+        .window_mutex = PTHREAD_MUTEX_INITIALIZER,
+        .current_native_window = NULL,
+        .current_pipeline = NULL,
+        .current_bus = NULL,
+        .current_bus_source = NULL,
+        .latest_pipeline_gen = 0,
+        .active_pipeline_gen = 0,
+        .active_start_in_progress = FALSE,
+        .first_frame_sent = 0
+#ifdef GST_PLAYER_ONLY
+        , .last_latency_log_gen = 0
+        , .last_latency_log_live = FALSE
+        , .last_latency_log_min_ms = 0
+        , .last_latency_log_max_ms = G_MAXUINT64
+        , .last_latency_log_has_max = FALSE
+#endif
+    }
+};
+
+static inline int sanitize_slot(jint slot) {
+    return (slot >= 0 && slot < MAX_PLAYER_SLOTS) ? (int)slot : 0;
+}
+
+static inline uint32_t sanitize_gen(uint32_t gen) {
+    return gen & 0x7FFFFFFFu;
+}
+
+static inline gpointer pack_slot_gen(int slot, uint32_t gen) {
+    uint32_t packed = (((uint32_t)(slot & 1)) << 31) | (gen & 0x7FFFFFFFu);
+    return (gpointer)(uintptr_t)packed;
+}
+
+static inline int unpack_slot(gpointer user_data) {
+    uint32_t packed = (uint32_t)(uintptr_t)user_data;
+    return (int)((packed >> 31) & 1u);
+}
+
+static inline uint32_t unpack_gen(gpointer user_data) {
+    uint32_t packed = (uint32_t)(uintptr_t)user_data;
+    return packed & 0x7FFFFFFFu;
+}
+
 #ifndef GST_PLAYER_ONLY
 static pthread_mutex_t rtsp_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -29,16 +113,6 @@ static GstRTSPServer *rtsp_server = NULL;
 static guint rtsp_server_source_id = 0;
 static gboolean rtsp_server_running = FALSE;
 #endif
-
-/* Native window and pipeline references */
-static ANativeWindow *current_native_window = NULL;
-static GstElement *current_pipeline = NULL;
-static GstBus *current_bus = NULL;
-static GSource *current_bus_source = NULL;
-static uint32_t latest_pipeline_gen = 0;
-static volatile uint32_t active_pipeline_gen = 0;
-static gboolean active_start_in_progress = FALSE;
-static volatile gint first_frame_sent = 0;
 
 #ifdef GST_PLAYER_ONLY
 /* Zero-overhead player mode: disable verbose GStreamer debug logging on hot streaming threads */
@@ -61,6 +135,9 @@ static jmethodID on_native_message_mid = NULL;
 static jmethodID on_native_state_changed_mid = NULL;
 #ifdef GST_PLAYER_ONLY
 static jmethodID on_native_first_frame_mid = NULL;
+static jmethodID on_native_slot_message_mid = NULL;
+static jmethodID on_native_slot_state_changed_mid = NULL;
+static jmethodID on_native_slot_first_frame_mid = NULL;
 #endif
 
 /*
@@ -107,22 +184,68 @@ static void notify_java_state(const char *state_name) {
     (*env)->DeleteLocalRef(env, jstate);
 }
 
+static void notify_java_slot_message(int slot, uint32_t gen, const char *message, gboolean is_error) {
 #ifdef GST_PLAYER_ONLY
-static void notify_java_first_frame(void) {
-    if (gstreamer_bridge_class == NULL || on_native_first_frame_mid == NULL) return;
-    JNIEnv *env = get_jni_env();
-    if (env == NULL) return;
-    (*env)->CallStaticVoidMethod(env, gstreamer_bridge_class, on_native_first_frame_mid);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    if (gstreamer_bridge_class != NULL && on_native_slot_message_mid != NULL) {
+        JNIEnv *env = get_jni_env();
+        if (env == NULL) return;
+        jstring jmsg = (*env)->NewStringUTF(env, message ? message : "");
+        (*env)->CallStaticVoidMethod(env, gstreamer_bridge_class, on_native_slot_message_mid,
+            (jint)slot, (jlong)gen, jmsg, (jboolean)is_error);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, jmsg);
+        return;
     }
+#else
+    (void)slot;
+    (void)gen;
+#endif
+    notify_java_message(message, is_error);
 }
 
-static uint32_t last_latency_log_gen = 0;
-static gboolean last_latency_log_live = FALSE;
-static guint64 last_latency_log_min_ms = 0;
-static guint64 last_latency_log_max_ms = G_MAXUINT64;
-static gboolean last_latency_log_has_max = FALSE;
+static void notify_java_slot_state(int slot, uint32_t gen, const char *state_name) {
+#ifdef GST_PLAYER_ONLY
+    if (gstreamer_bridge_class != NULL && on_native_slot_state_changed_mid != NULL) {
+        JNIEnv *env = get_jni_env();
+        if (env == NULL) return;
+        jstring jstate = (*env)->NewStringUTF(env, state_name ? state_name : "UNKNOWN");
+        (*env)->CallStaticVoidMethod(env, gstreamer_bridge_class, on_native_slot_state_changed_mid,
+            (jint)slot, (jlong)gen, jstate);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, jstate);
+        return;
+    }
+#else
+    (void)slot;
+    (void)gen;
+#endif
+    notify_java_state(state_name);
+}
+
+#ifdef GST_PLAYER_ONLY
+static void notify_java_slot_first_frame(int slot, uint32_t gen) {
+    if (gstreamer_bridge_class == NULL) return;
+    JNIEnv *env = get_jni_env();
+    if (env == NULL) return;
+    if (on_native_slot_first_frame_mid != NULL) {
+        (*env)->CallStaticVoidMethod(env, gstreamer_bridge_class, on_native_slot_first_frame_mid,
+            (jint)slot, (jlong)gen);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return;
+    }
+    if (on_native_first_frame_mid != NULL) {
+        (*env)->CallStaticVoidMethod(env, gstreamer_bridge_class, on_native_first_frame_mid);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+}
 
 static GstElement *find_sink_with_stats_in_bin(GstBin *bin, gboolean video_only) {
     if (bin == NULL) return NULL;
@@ -187,8 +310,9 @@ static GstElement *find_video_sink_element(GstElement *pipe) {
     return find_sink_with_stats_in_bin(GST_BIN(pipe), FALSE);
 }
 
-static void log_pipeline_latency(GstElement *pipe, uint32_t gen) {
+static void log_pipeline_latency(int slot, GstElement *pipe, uint32_t gen) {
     if (pipe == NULL) return;
+    PlayerSlot *s = &player_slots[slot];
     GstQuery *q = gst_query_new_latency();
     if (gst_element_query(pipe, q)) {
         gboolean live = FALSE;
@@ -200,18 +324,18 @@ static void log_pipeline_latency(GstElement *pipe, uint32_t gen) {
         gboolean has_max = GST_CLOCK_TIME_IS_VALID(max_lat);
         guint64 max_ms = has_max ? GST_TIME_AS_MSECONDS(max_lat) : 0;
 
-        gboolean duplicate = (gen == last_latency_log_gen &&
-            live == last_latency_log_live &&
-            min_ms == last_latency_log_min_ms &&
-            has_max == last_latency_log_has_max &&
-            (!has_max || max_ms == last_latency_log_max_ms));
+        gboolean duplicate = (gen == s->last_latency_log_gen &&
+            live == s->last_latency_log_live &&
+            min_ms == s->last_latency_log_min_ms &&
+            has_max == s->last_latency_log_has_max &&
+            (!has_max || max_ms == s->last_latency_log_max_ms));
 
         if (!duplicate) {
-            last_latency_log_gen = gen;
-            last_latency_log_live = live;
-            last_latency_log_min_ms = min_ms;
-            last_latency_log_has_max = has_max;
-            last_latency_log_max_ms = max_ms;
+            s->last_latency_log_gen = gen;
+            s->last_latency_log_live = live;
+            s->last_latency_log_min_ms = min_ms;
+            s->last_latency_log_has_max = has_max;
+            s->last_latency_log_max_ms = max_ms;
 
             gchar *msg = has_max
                 ? g_strdup_printf("[LATENCY] live=%s | min=%" G_GUINT64_FORMAT "ms | max=%" G_GUINT64_FORMAT "ms",
@@ -219,14 +343,14 @@ static void log_pipeline_latency(GstElement *pipe, uint32_t gen) {
                 : g_strdup_printf("[LATENCY] live=%s | min=%" G_GUINT64_FORMAT "ms | max=unlimited",
                     live ? "yes" : "no", min_ms);
             LOGI("%s", msg);
-            notify_java_message(msg, FALSE);
+            notify_java_slot_message(slot, gen, msg, FALSE);
             g_free(msg);
         }
     }
     gst_query_unref(q);
 }
 
-static void log_negotiated_video_and_decoders(GstElement *pipe, uint32_t gen) {
+static void log_negotiated_video_and_decoders(int slot, GstElement *pipe, uint32_t gen) {
     if (pipe == NULL || !GST_IS_BIN(pipe)) return;
 
     /* 1. Negotiated video caps & concrete sink */
@@ -277,13 +401,13 @@ static void log_negotiated_video_and_decoders(GstElement *pipe, uint32_t gen) {
                     sink_name ? sink_name : "unknown");
             }
             LOGI("%s", video_msg);
-            notify_java_message(video_msg, FALSE);
+            notify_java_slot_message(slot, gen, video_msg, FALSE);
             g_free(video_msg);
             if (feat_str != NULL) g_free(feat_str);
         } else {
             gchar *video_msg = g_strdup_printf("[VIDEO] sink=%s", sink_name ? sink_name : "unknown");
             LOGI("%s", video_msg);
-            notify_java_message(video_msg, FALSE);
+            notify_java_slot_message(slot, gen, video_msg, FALSE);
             g_free(video_msg);
         }
         if (caps != NULL) gst_caps_unref(caps);
@@ -329,28 +453,30 @@ static void log_negotiated_video_and_decoders(GstElement *pipe, uint32_t gen) {
         ? g_strdup_printf("[DECODER] %s", dec_list->str)
         : g_strdup("[DECODER] none (raw/uncompressed source)");
     LOGI("%s", dec_msg);
-    notify_java_message(dec_msg, FALSE);
+    notify_java_slot_message(slot, gen, dec_msg, FALSE);
     g_free(dec_msg);
     g_string_free(dec_list, TRUE);
 
     /* 3. Reported live pipeline latency */
-    log_pipeline_latency(pipe, gen);
+    log_pipeline_latency(slot, pipe, gen);
 }
 
 static gboolean notify_first_frame_idle_cb(gpointer user_data) {
-    uint32_t gen = (uint32_t)(uintptr_t)user_data;
-    if (gen == __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE)) {
-        LOGI("First video frame reached sink (gen=%u)", gen);
-        notify_java_first_frame();
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
+    PlayerSlot *s = &player_slots[slot];
+    if (gen == __atomic_load_n(&s->active_pipeline_gen, __ATOMIC_ACQUIRE)) {
+        LOGI("First video frame reached sink (slot=%d, gen=%u)", slot, gen);
+        notify_java_slot_first_frame(slot, gen);
 
-        pthread_mutex_lock(&pipeline_mutex);
-        GstElement *pipe = (current_pipeline != NULL && active_pipeline_gen == gen)
-            ? GST_ELEMENT(gst_object_ref(current_pipeline))
+        pthread_mutex_lock(&s->pipeline_mutex);
+        GstElement *pipe = (s->current_pipeline != NULL && s->active_pipeline_gen == gen)
+            ? GST_ELEMENT(gst_object_ref(s->current_pipeline))
             : NULL;
-        pthread_mutex_unlock(&pipeline_mutex);
+        pthread_mutex_unlock(&s->pipeline_mutex);
 
         if (pipe != NULL) {
-            log_negotiated_video_and_decoders(pipe, gen);
+            log_negotiated_video_and_decoders(slot, pipe, gen);
             gst_object_unref(pipe);
         }
     }
@@ -358,9 +484,11 @@ static gboolean notify_first_frame_idle_cb(gpointer user_data) {
 }
 
 static GstPadProbeReturn first_frame_probe_cb(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
-    uint32_t probe_gen = (uint32_t)(uintptr_t)user_data;
-    if (probe_gen == __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE)) {
-        if (__atomic_exchange_n(&first_frame_sent, 1, __ATOMIC_ACQ_REL) == 0) {
+    int slot = unpack_slot(user_data);
+    uint32_t probe_gen = unpack_gen(user_data);
+    PlayerSlot *s = &player_slots[slot];
+    if (probe_gen == __atomic_load_n(&s->active_pipeline_gen, __ATOMIC_ACQUIRE)) {
+        if (__atomic_exchange_n(&s->first_frame_sent, 1, __ATOMIC_ACQ_REL) == 0) {
             if (gst_main_context != NULL) {
                 g_main_context_invoke(gst_main_context, notify_first_frame_idle_cb, user_data);
             }
@@ -370,23 +498,27 @@ static GstPadProbeReturn first_frame_probe_cb(GstPad *pad, GstPadProbeInfo *info
     return GST_PAD_PROBE_REMOVE;
 }
 
-static void attach_first_frame_probe_to_element(GstElement *elem, uint32_t gen) {
+static void attach_first_frame_probe_to_element(GstElement *elem, int slot, uint32_t gen) {
     if (elem == NULL) return;
     GstPad *sink_pad = gst_element_get_static_pad(elem, "sink");
     if (sink_pad != NULL) {
         gst_pad_add_probe(sink_pad, GST_PAD_PROBE_TYPE_BUFFER,
-            first_frame_probe_cb, (gpointer)(uintptr_t)gen, NULL);
+            first_frame_probe_cb, pack_slot_gen(slot, gen), NULL);
         gst_object_unref(sink_pad);
     }
 }
 
-static void attach_first_frame_probes_to_sinks(GstElement *pipeline, uint32_t gen) {
+static void attach_first_frame_probes_to_sinks(GstElement *pipeline, int slot, uint32_t gen) {
     if (pipeline == NULL || !GST_IS_BIN(pipeline)) return;
     GstIterator *it = gst_bin_iterate_sinks(GST_BIN(pipeline));
     GValue item = G_VALUE_INIT;
     while (gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
         GstElement *sink = GST_ELEMENT(g_value_get_object(&item));
-        attach_first_frame_probe_to_element(sink, gen);
+        GstElementFactory *factory = sink ? gst_element_get_factory(sink) : NULL;
+        const gchar *klass = factory ? gst_element_factory_get_klass(factory) : NULL;
+        if (klass == NULL || strstr(klass, "Audio") == NULL) {
+            attach_first_frame_probe_to_element(sink, slot, gen);
+        }
         g_value_unset(&item);
     }
     gst_iterator_free(it);
@@ -422,7 +554,7 @@ static void gst_native_log_handler(GstDebugCategory *category, GstDebugLevel lev
 /*
  * Prevent tcpclientsrc from hanging indefinitely (~127s OS SYN timeout) when user omitted timeout=
  */
-static void configure_default_network_timeouts(GstElement *pipeline) {
+static void configure_default_network_timeouts(int slot, uint32_t gen, GstElement *pipeline) {
     if (pipeline == NULL || !GST_IS_BIN(pipeline)) return;
     GstIterator *it = gst_bin_iterate_recurse(GST_BIN(pipeline));
     GValue item = G_VALUE_INIT;
@@ -437,7 +569,10 @@ static void configure_default_network_timeouts(GstElement *pipeline) {
                 g_object_set(G_OBJECT(elem), "timeout", (guint)5, NULL);
                 LOGI("Applied default 5s connect timeout to tcpclientsrc");
 #ifdef GST_PLAYER_ONLY
-                notify_java_message("[NET] tcpclientsrc timeout not set -> applied default 5s", FALSE);
+                notify_java_slot_message(slot, gen, "[NET] tcpclientsrc timeout not set -> applied default 5s", FALSE);
+#else
+                (void)slot;
+                (void)gen;
 #endif
             }
         }
@@ -489,22 +624,24 @@ static void teardown_pipeline_async(GstElement *pipe, GstBus *bus) {
  */
 static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (gst_is_video_overlay_prepare_window_handle_message(msg)) {
-        uint32_t msg_gen = (uint32_t)(uintptr_t)user_data;
-        if (msg_gen != 0 && msg_gen != __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE)) {
+        int slot = unpack_slot(user_data);
+        uint32_t msg_gen = unpack_gen(user_data);
+        PlayerSlot *s = &player_slots[slot];
+        if (msg_gen != 0 && msg_gen != __atomic_load_n(&s->active_pipeline_gen, __ATOMIC_ACQUIRE)) {
             gst_message_unref(msg);
             return GST_BUS_DROP;
         }
         GstVideoOverlay *overlay = GST_VIDEO_OVERLAY(GST_MESSAGE_SRC(msg));
-        pthread_mutex_lock(&window_mutex);
-        if (current_native_window != NULL) {
-            LOGI("bus_sync_handler: binding ANativeWindow %p to overlay sink", current_native_window);
-            gst_video_overlay_set_window_handle(overlay, (guintptr)current_native_window);
+        pthread_mutex_lock(&s->window_mutex);
+        if (s->current_native_window != NULL) {
+            LOGI("bus_sync_handler[slot=%d]: binding ANativeWindow %p to overlay sink", slot, s->current_native_window);
+            gst_video_overlay_set_window_handle(overlay, (guintptr)s->current_native_window);
         } else {
-            LOGW("bus_sync_handler: prepare-window-handle received but native_window is NULL");
+            LOGW("bus_sync_handler[slot=%d]: prepare-window-handle received but native_window is NULL", slot);
         }
-        pthread_mutex_unlock(&window_mutex);
+        pthread_mutex_unlock(&s->window_mutex);
 #ifdef GST_PLAYER_ONLY
-        attach_first_frame_probe_to_element(GST_ELEMENT(GST_MESSAGE_SRC(msg)), msg_gen);
+        attach_first_frame_probe_to_element(GST_ELEMENT(GST_MESSAGE_SRC(msg)), slot, msg_gen);
 #endif
         gst_message_unref(msg);
         return GST_BUS_DROP;
@@ -516,20 +653,23 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *msg, gpointer u
  * Asynchronous bus message callbacks
  */
 static gboolean is_stale_callback(gpointer user_data) {
-    uint32_t cb_gen = (uint32_t)(uintptr_t)user_data;
+    int slot = unpack_slot(user_data);
+    uint32_t cb_gen = unpack_gen(user_data);
     if (cb_gen == 0) return FALSE;
-    return cb_gen != __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE);
+    return cb_gen != __atomic_load_n(&player_slots[slot].active_pipeline_gen, __ATOMIC_ACQUIRE);
 }
 
 static void error_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (is_stale_callback(user_data)) return;
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
     GError *err = NULL;
     gchar *debug_info = NULL;
     gst_message_parse_error(msg, &err, &debug_info);
     gchar *msg_str = g_strdup_printf("ERROR [%s]: %s (%s)",
         GST_OBJECT_NAME(msg->src), err ? err->message : "unknown", debug_info ? debug_info : "no debug");
     LOGE("%s", msg_str);
-    notify_java_message(msg_str, TRUE);
+    notify_java_slot_message(slot, gen, msg_str, TRUE);
     g_free(msg_str);
     if (err) g_error_free(err);
     if (debug_info) g_free(debug_info);
@@ -537,13 +677,15 @@ static void error_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
 
 static void warning_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (is_stale_callback(user_data)) return;
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
     GError *err = NULL;
     gchar *debug_info = NULL;
     gst_message_parse_warning(msg, &err, &debug_info);
     gchar *msg_str = g_strdup_printf("WARNING [%s]: %s (%s)",
         GST_OBJECT_NAME(msg->src), err ? err->message : "unknown", debug_info ? debug_info : "no debug");
     LOGW("%s", msg_str);
-    notify_java_message(msg_str, FALSE);
+    notify_java_slot_message(slot, gen, msg_str, FALSE);
     g_free(msg_str);
     if (err) g_error_free(err);
     if (debug_info) g_free(debug_info);
@@ -567,19 +709,24 @@ static void info_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
 
 static void buffering_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (is_stale_callback(user_data)) return;
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
     gint percent = 0;
     gst_message_parse_buffering(msg, &percent);
     gchar *msg_str = g_strdup_printf("Buffering: %d%%", percent);
     LOGI("%s", msg_str);
-    notify_java_message(msg_str, FALSE);
+    notify_java_slot_message(slot, gen, msg_str, FALSE);
     g_free(msg_str);
 }
 
 static void state_changed_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (is_stale_callback(user_data)) return;
-    pthread_mutex_lock(&pipeline_mutex);
-    gboolean is_current = (current_pipeline != NULL && GST_MESSAGE_SRC(msg) == GST_OBJECT(current_pipeline));
-    pthread_mutex_unlock(&pipeline_mutex);
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
+    PlayerSlot *s = &player_slots[slot];
+    pthread_mutex_lock(&s->pipeline_mutex);
+    gboolean is_current = (s->current_pipeline != NULL && GST_MESSAGE_SRC(msg) == GST_OBJECT(s->current_pipeline));
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     if (is_current) {
         GstState old_s, new_s, pend_s;
@@ -587,39 +734,43 @@ static void state_changed_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
         const gchar *old_name = gst_element_state_get_name(old_s);
         const gchar *new_name = gst_element_state_get_name(new_s);
         const gchar *pend_name = gst_element_state_get_name(pend_s);
-        LOGI("Pipeline state changed from %s to %s (pending: %s)", old_name, new_name, pend_name);
+        LOGI("Pipeline[slot=%d] state changed from %s to %s (pending: %s)", slot, old_name, new_name, pend_name);
 #ifdef GST_PLAYER_ONLY
         gchar *state_log = (pend_s != GST_STATE_VOID_PENDING)
             ? g_strdup_printf("STATE: %s -> %s (pending: %s)", old_name, new_name, pend_name)
             : g_strdup_printf("STATE: %s -> %s", old_name, new_name);
-        notify_java_message(state_log, FALSE);
+        notify_java_slot_message(slot, gen, state_log, FALSE);
         g_free(state_log);
 #endif
-        notify_java_state(new_name);
+        notify_java_slot_state(slot, gen, new_name);
     }
 }
 
 static void eos_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (is_stale_callback(user_data)) return;
-    LOGI("Pipeline reached end-of-stream (EOS)");
-    notify_java_message("End of stream reached (EOS)", FALSE);
-    notify_java_state("NULL");
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
+    LOGI("Pipeline[slot=%d] reached end-of-stream (EOS)", slot);
+    notify_java_slot_message(slot, gen, "End of stream reached (EOS)", FALSE);
+    notify_java_slot_state(slot, gen, "NULL");
 }
 
 #ifdef GST_PLAYER_ONLY
 static void latency_cb(GstBus *bus, GstMessage *msg, gpointer user_data) {
     if (is_stale_callback(user_data)) return;
-    uint32_t gen = (uint32_t)(uintptr_t)user_data;
+    int slot = unpack_slot(user_data);
+    uint32_t gen = unpack_gen(user_data);
+    PlayerSlot *s = &player_slots[slot];
 
-    pthread_mutex_lock(&pipeline_mutex);
-    GstElement *pipe = (current_pipeline != NULL && active_pipeline_gen == gen)
-        ? GST_ELEMENT(gst_object_ref(current_pipeline))
+    pthread_mutex_lock(&s->pipeline_mutex);
+    GstElement *pipe = (s->current_pipeline != NULL && s->active_pipeline_gen == gen)
+        ? GST_ELEMENT(gst_object_ref(s->current_pipeline))
         : NULL;
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     if (pipe != NULL) {
         gst_bin_recalculate_latency(GST_BIN(pipe));
-        log_pipeline_latency(pipe, gen);
+        log_pipeline_latency(slot, pipe, gen);
         gst_object_unref(pipe);
     }
 }
@@ -711,54 +862,73 @@ Java_com_example_gstreamer_GStreamerBridge_nativeCheckGStreamerInit(JNIEnv *env,
 }
 
 /*
- * Tutorial 3: Attach Android Surface to GStreamer
+ * Tutorial 3: Attach Android Surface to GStreamer slot
  */
-JNIEXPORT void JNICALL
-Java_com_example_gstreamer_GStreamerBridge_nativeSetSurface(JNIEnv *env, jobject thiz, jobject surface) {
+static void set_surface_for_slot_internal(JNIEnv *env, int slot, jobject surface) {
+    PlayerSlot *s = &player_slots[slot];
     ANativeWindow *new_win = NULL;
     if (surface != NULL) {
         new_win = ANativeWindow_fromSurface(env, surface);
-        LOGI("ANativeWindow_fromSurface returned: %p", new_win);
+        LOGI("ANativeWindow_fromSurface[slot=%d] returned: %p", slot, new_win);
     }
 
-    pthread_mutex_lock(&window_mutex);
-    if (current_native_window != NULL && current_native_window != new_win) {
-        ANativeWindow_release(current_native_window);
+    pthread_mutex_lock(&s->window_mutex);
+    if (s->current_native_window != NULL) {
+        ANativeWindow_release(s->current_native_window);
     }
-    current_native_window = new_win;
-    ANativeWindow *active_win = current_native_window;
-    pthread_mutex_unlock(&window_mutex);
+    s->current_native_window = new_win;
+    ANativeWindow *active_win = s->current_native_window;
+    if (active_win != NULL) {
+        ANativeWindow_acquire(active_win);
+    }
+    pthread_mutex_unlock(&s->window_mutex);
 
-    pthread_mutex_lock(&pipeline_mutex);
+    pthread_mutex_lock(&s->pipeline_mutex);
     GstElement *pipe = NULL;
-    if (current_pipeline != NULL && !active_start_in_progress && active_win != NULL) {
-        pipe = GST_ELEMENT(gst_object_ref(current_pipeline));
+    if (s->current_pipeline != NULL && !s->active_start_in_progress && active_win != NULL) {
+        pipe = GST_ELEMENT(gst_object_ref(s->current_pipeline));
     }
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     if (pipe != NULL) {
         GstElement *overlay = gst_bin_get_by_interface(GST_BIN(pipe), GST_TYPE_VIDEO_OVERLAY);
         if (overlay != NULL) {
-            LOGI("Binding active window %p to overlay", active_win);
+            LOGI("Binding active window %p to overlay[slot=%d]", active_win, slot);
             gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(overlay), (guintptr)active_win);
             gst_video_overlay_expose(GST_VIDEO_OVERLAY(overlay));
             gst_object_unref(overlay);
         }
         gst_object_unref(pipe);
     }
+
+    if (active_win != NULL) {
+        ANativeWindow_release(active_win);
+    }
 }
 
-/*
- * Tutorial 3: Detach Android Surface
- */
 JNIEXPORT void JNICALL
-Java_com_example_gstreamer_GStreamerBridge_nativeClearSurface(JNIEnv *env, jobject thiz) {
-    pthread_mutex_lock(&pipeline_mutex);
+Java_com_example_gstreamer_GStreamerBridge_nativeSetSurface(JNIEnv *env, jobject thiz, jobject surface) {
+    set_surface_for_slot_internal(env, 0, surface);
+}
+
+#ifdef GST_PLAYER_ONLY
+JNIEXPORT void JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeSetSurfaceForSlot(JNIEnv *env, jobject thiz, jint slot, jobject surface) {
+    set_surface_for_slot_internal(env, sanitize_slot(slot), surface);
+}
+#endif
+
+/*
+ * Tutorial 3: Detach Android Surface from GStreamer slot
+ */
+static void clear_surface_for_slot_internal(int slot) {
+    PlayerSlot *s = &player_slots[slot];
+    pthread_mutex_lock(&s->pipeline_mutex);
     GstElement *pipe = NULL;
-    if (current_pipeline != NULL && !active_start_in_progress) {
-        pipe = GST_ELEMENT(gst_object_ref(current_pipeline));
+    if (s->current_pipeline != NULL && !s->active_start_in_progress) {
+        pipe = GST_ELEMENT(gst_object_ref(s->current_pipeline));
     }
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     if (pipe != NULL) {
         GstElement *overlay = gst_bin_get_by_interface(GST_BIN(pipe), GST_TYPE_VIDEO_OVERLAY);
@@ -769,53 +939,71 @@ Java_com_example_gstreamer_GStreamerBridge_nativeClearSurface(JNIEnv *env, jobje
         gst_object_unref(pipe);
     }
 
-    pthread_mutex_lock(&window_mutex);
-    if (current_native_window != NULL) {
-        ANativeWindow_release(current_native_window);
-        current_native_window = NULL;
-        LOGI("Native window cleared and released");
+    pthread_mutex_lock(&s->window_mutex);
+    if (s->current_native_window != NULL) {
+        ANativeWindow_release(s->current_native_window);
+        s->current_native_window = NULL;
+        LOGI("Native window[slot=%d] cleared and released", slot);
     }
-    pthread_mutex_unlock(&window_mutex);
+    pthread_mutex_unlock(&s->window_mutex);
 }
+
+JNIEXPORT void JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeClearSurface(JNIEnv *env, jobject thiz) {
+    clear_surface_for_slot_internal(0);
+}
+
+#ifdef GST_PLAYER_ONLY
+JNIEXPORT void JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeClearSurfaceForSlot(JNIEnv *env, jobject thiz, jint slot) {
+    clear_surface_for_slot_internal(sanitize_slot(slot));
+}
+#endif
 
 #ifndef GST_PLAYER_ONLY
 static GstElement *active_app_src = NULL;
 #endif
 
-static void stop_pipeline_internal(uint32_t request_gen, gboolean use_explicit_gen) {
+static void stop_pipeline_internal(int slot, uint32_t request_gen, gboolean use_explicit_gen) {
+    PlayerSlot *s = &player_slots[slot];
     GstElement *old_pipe = NULL;
     GstBus *old_bus = NULL;
     GSource *old_source = NULL;
     gboolean was_starting = FALSE;
     gboolean accepted = FALSE;
 
-    pthread_mutex_lock(&pipeline_mutex);
+    request_gen = sanitize_gen(request_gen);
+
+    pthread_mutex_lock(&s->pipeline_mutex);
     if (!use_explicit_gen) {
-        latest_pipeline_gen++;
-        request_gen = latest_pipeline_gen;
+        s->latest_pipeline_gen = sanitize_gen(s->latest_pipeline_gen + 1);
+        if (s->latest_pipeline_gen == 0) s->latest_pipeline_gen = 1;
+        request_gen = s->latest_pipeline_gen;
         accepted = TRUE;
-    } else if (request_gen >= latest_pipeline_gen) {
-        latest_pipeline_gen = request_gen;
+    } else if (request_gen >= s->latest_pipeline_gen) {
+        s->latest_pipeline_gen = request_gen;
         accepted = TRUE;
     }
 
     if (accepted) {
-        __atomic_store_n(&active_pipeline_gen, request_gen, __ATOMIC_RELEASE);
-        __atomic_store_n(&first_frame_sent, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->active_pipeline_gen, request_gen, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->first_frame_sent, 0, __ATOMIC_RELEASE);
 #ifndef GST_PLAYER_ONLY
-        active_app_src = NULL;
+        if (slot == 0) {
+            active_app_src = NULL;
+        }
 #endif
-        old_pipe = current_pipeline;
-        old_bus = current_bus;
-        old_source = current_bus_source;
-        was_starting = active_start_in_progress;
+        old_pipe = s->current_pipeline;
+        old_bus = s->current_bus;
+        old_source = s->current_bus_source;
+        was_starting = s->active_start_in_progress;
 
-        current_pipeline = NULL;
-        current_bus = NULL;
-        current_bus_source = NULL;
-        active_start_in_progress = FALSE;
+        s->current_pipeline = NULL;
+        s->current_bus = NULL;
+        s->current_bus_source = NULL;
+        s->active_start_in_progress = FALSE;
     }
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     if (!accepted) {
         return;
@@ -831,23 +1019,23 @@ static void stop_pipeline_internal(uint32_t request_gen, gboolean use_explicit_g
 
     if (old_pipe != NULL) {
         if (was_starting) {
-            LOGI("Detaching blocked starting pipeline asynchronously...");
+            LOGI("Detaching blocked starting pipeline[slot=%d] asynchronously...", slot);
             teardown_pipeline_async(old_pipe, old_bus);
         } else {
-            LOGI("Stopping pipeline to GST_STATE_NULL...");
+            LOGI("Stopping pipeline[slot=%d] to GST_STATE_NULL...", slot);
             gst_element_set_state(old_pipe, GST_STATE_NULL);
             if (old_bus != NULL) {
                 gst_object_unref(old_bus);
             }
             gst_object_unref(old_pipe);
-            LOGI("Pipeline stopped successfully");
+            LOGI("Pipeline[slot=%d] stopped successfully", slot);
         }
     } else if (old_bus != NULL) {
         gst_object_unref(old_bus);
     }
 
-    if (request_gen == __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE)) {
-        notify_java_state("NULL");
+    if (request_gen == __atomic_load_n(&s->active_pipeline_gen, __ATOMIC_ACQUIRE)) {
+        notify_java_slot_state(slot, request_gen, "NULL");
     }
 }
 
@@ -856,17 +1044,22 @@ static void stop_pipeline_internal(uint32_t request_gen, gboolean use_explicit_g
  */
 JNIEXPORT void JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeStopPipeline(JNIEnv *env, jobject thiz) {
-    stop_pipeline_internal(0, FALSE);
+    stop_pipeline_internal(0, 0, FALSE);
 }
 
 #ifdef GST_PLAYER_ONLY
 JNIEXPORT void JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeStopPipelineWithGen(JNIEnv *env, jobject thiz, jlong gen) {
-    stop_pipeline_internal((uint32_t)gen, TRUE);
+    stop_pipeline_internal(0, (uint32_t)gen, TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeStopPipelineForSlot(JNIEnv *env, jobject thiz, jint slot, jlong gen) {
+    stop_pipeline_internal(sanitize_slot(slot), (uint32_t)gen, TRUE);
 }
 #endif
 
-static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint32_t request_gen, gboolean use_explicit_gen) {
+static jstring start_pipeline_internal(JNIEnv *env, int slot, jstring pipeline_desc, uint32_t request_gen, gboolean use_explicit_gen) {
     const char *desc = (*env)->GetStringUTFChars(env, pipeline_desc, NULL);
     if (desc == NULL || strlen(desc) == 0) {
         if (desc != NULL) (*env)->ReleaseStringUTFChars(env, pipeline_desc, desc);
@@ -877,40 +1070,46 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
 
     ensure_worker_thread();
 
+    PlayerSlot *s = &player_slots[slot];
     GstElement *old_pipe = NULL;
     GstBus *old_bus = NULL;
     GSource *old_source = NULL;
     gboolean old_was_starting = FALSE;
     uint32_t gen = 0;
 
-    pthread_mutex_lock(&pipeline_mutex);
+    request_gen = sanitize_gen(request_gen);
+
+    pthread_mutex_lock(&s->pipeline_mutex);
     if (!use_explicit_gen) {
-        latest_pipeline_gen++;
-        gen = latest_pipeline_gen;
-    } else if (request_gen < latest_pipeline_gen) {
-        pthread_mutex_unlock(&pipeline_mutex);
+        s->latest_pipeline_gen = sanitize_gen(s->latest_pipeline_gen + 1);
+        if (s->latest_pipeline_gen == 0) s->latest_pipeline_gen = 1;
+        gen = s->latest_pipeline_gen;
+    } else if (request_gen < s->latest_pipeline_gen) {
+        pthread_mutex_unlock(&s->pipeline_mutex);
         g_free(desc_copy);
         return NULL; /* Superseded before start */
     } else {
-        latest_pipeline_gen = request_gen;
+        s->latest_pipeline_gen = request_gen;
         gen = request_gen;
     }
 
-    __atomic_store_n(&active_pipeline_gen, gen, __ATOMIC_RELEASE);
-    __atomic_store_n(&first_frame_sent, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->active_pipeline_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->first_frame_sent, 0, __ATOMIC_RELEASE);
 #ifndef GST_PLAYER_ONLY
-    active_app_src = NULL;
+    if (slot == 0) {
+        active_app_src = NULL;
+    }
 #endif
-    old_pipe = current_pipeline;
-    old_bus = current_bus;
-    old_source = current_bus_source;
-    old_was_starting = active_start_in_progress;
+    old_pipe = s->current_pipeline;
+    old_bus = s->current_bus;
+    old_source = s->current_bus_source;
+    old_was_starting = s->active_start_in_progress;
 
-    current_pipeline = NULL;
-    current_bus = NULL;
-    current_bus_source = NULL;
-    active_start_in_progress = FALSE;
-    pthread_mutex_unlock(&pipeline_mutex);
+    s->current_pipeline = NULL;
+    s->current_bus = NULL;
+    s->current_bus_source = NULL;
+    s->active_start_in_progress = FALSE;
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     /* Clean up previous pipeline outside pipeline_mutex */
     if (old_source != NULL) {
@@ -922,10 +1121,10 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
     }
     if (old_pipe != NULL) {
         if (old_was_starting) {
-            LOGI("Detaching previous blocked pipeline asynchronously...");
+            LOGI("Detaching previous blocked pipeline[slot=%d] asynchronously...", slot);
             teardown_pipeline_async(old_pipe, old_bus);
         } else {
-            LOGI("Cleaning up previous pipeline...");
+            LOGI("Cleaning up previous pipeline[slot=%d]...", slot);
             gst_element_set_state(old_pipe, GST_STATE_NULL);
             if (old_bus != NULL) {
                 gst_object_unref(old_bus);
@@ -936,14 +1135,14 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
         gst_object_unref(old_bus);
     }
 
-    LOGI("Parsing pipeline (gen=%u): %s", gen, desc_copy);
+    LOGI("Parsing pipeline[slot=%d] (gen=%u): %s", slot, gen, desc_copy);
     GError *error = NULL;
     GstElement *new_pipe = gst_parse_launch(desc_copy, &error);
     g_free(desc_copy);
 
     if (error != NULL) {
-        LOGE("gst_parse_launch error: %s", error->message);
-        jstring err_str = (gen == __atomic_load_n(&active_pipeline_gen, __ATOMIC_ACQUIRE))
+        LOGE("gst_parse_launch[slot=%d] error: %s", slot, error->message);
+        jstring err_str = (gen == __atomic_load_n(&s->active_pipeline_gen, __ATOMIC_ACQUIRE))
             ? (*env)->NewStringUTF(env, error->message)
             : NULL;
         g_error_free(error);
@@ -953,89 +1152,94 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
         return err_str;
     }
 
-    configure_default_network_timeouts(new_pipe);
+    configure_default_network_timeouts(slot, gen, new_pipe);
 
     GstBus *new_bus = gst_pipeline_get_bus(GST_PIPELINE(new_pipe));
     GSource *new_source = NULL;
+    gpointer cb_tag = pack_slot_gen(slot, gen);
 
-    pthread_mutex_lock(&pipeline_mutex);
-    if (gen != latest_pipeline_gen) {
-        pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_lock(&s->pipeline_mutex);
+    if (gen != s->latest_pipeline_gen) {
+        pthread_mutex_unlock(&s->pipeline_mutex);
         if (new_bus != NULL) gst_object_unref(new_bus);
         gst_object_unref(new_pipe);
         return NULL; /* Superseded while parsing */
     }
 
     if (new_bus != NULL) {
-        gst_bus_set_sync_handler(new_bus, (GstBusSyncHandler)bus_sync_handler, (gpointer)(uintptr_t)gen, NULL);
+        gst_bus_set_sync_handler(new_bus, (GstBusSyncHandler)bus_sync_handler, cb_tag, NULL);
 
         if (gst_main_context != NULL) {
             new_source = gst_bus_create_watch(new_bus);
             g_source_set_callback(new_source, (GSourceFunc)gst_bus_async_signal_func, NULL, NULL);
             g_source_attach(new_source, gst_main_context);
 
-            g_signal_connect(G_OBJECT(new_bus), "message::error", (GCallback)error_cb, (gpointer)(uintptr_t)gen);
-            g_signal_connect(G_OBJECT(new_bus), "message::warning", (GCallback)warning_cb, (gpointer)(uintptr_t)gen);
+            g_signal_connect(G_OBJECT(new_bus), "message::error", (GCallback)error_cb, cb_tag);
+            g_signal_connect(G_OBJECT(new_bus), "message::warning", (GCallback)warning_cb, cb_tag);
 #ifndef GST_PLAYER_ONLY
-            g_signal_connect(G_OBJECT(new_bus), "message::info", (GCallback)info_cb, (gpointer)(uintptr_t)gen);
+            g_signal_connect(G_OBJECT(new_bus), "message::info", (GCallback)info_cb, cb_tag);
 #endif
-            g_signal_connect(G_OBJECT(new_bus), "message::buffering", (GCallback)buffering_cb, (gpointer)(uintptr_t)gen);
-            g_signal_connect(G_OBJECT(new_bus), "message::state-changed", (GCallback)state_changed_cb, (gpointer)(uintptr_t)gen);
-            g_signal_connect(G_OBJECT(new_bus), "message::eos", (GCallback)eos_cb, (gpointer)(uintptr_t)gen);
+            g_signal_connect(G_OBJECT(new_bus), "message::buffering", (GCallback)buffering_cb, cb_tag);
+            g_signal_connect(G_OBJECT(new_bus), "message::state-changed", (GCallback)state_changed_cb, cb_tag);
+            g_signal_connect(G_OBJECT(new_bus), "message::eos", (GCallback)eos_cb, cb_tag);
 #ifdef GST_PLAYER_ONLY
-            g_signal_connect(G_OBJECT(new_bus), "message::latency", (GCallback)latency_cb, (gpointer)(uintptr_t)gen);
+            g_signal_connect(G_OBJECT(new_bus), "message::latency", (GCallback)latency_cb, cb_tag);
 #endif
         }
     }
 
 #ifdef GST_PLAYER_ONLY
-    attach_first_frame_probes_to_sinks(new_pipe, gen);
+    attach_first_frame_probes_to_sinks(new_pipe, slot, gen);
 #else
-    /* Check if pipeline contains an appsrc named 'mysource' */
-    GstElement *found_src = gst_bin_get_by_name(GST_BIN(new_pipe), "mysource");
-    if (found_src != NULL) {
-        active_app_src = found_src;
-        LOGI("Found appsrc element named 'mysource'");
-    } else {
-        active_app_src = NULL;
+    if (slot == 0) {
+        /* Check if pipeline contains an appsrc named 'mysource' */
+        GstElement *found_src = gst_bin_get_by_name(GST_BIN(new_pipe), "mysource");
+        if (found_src != NULL) {
+            active_app_src = found_src;
+            LOGI("Found appsrc element named 'mysource'");
+        } else {
+            active_app_src = NULL;
+        }
     }
 #endif
 
-    current_pipeline = new_pipe;
-    current_bus = new_bus;
-    current_bus_source = new_source;
-    active_start_in_progress = TRUE;
+    s->current_pipeline = new_pipe;
+    s->current_bus = new_bus;
+    s->current_bus_source = new_source;
+    s->active_start_in_progress = TRUE;
 
     /* Keep local ref while calling gst_element_set_state outside pipeline_mutex */
     gst_object_ref(new_pipe);
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     /* Set pipeline directly to PLAYING state (outside pipeline_mutex so stop/switch never blocks) */
     GstStateChangeReturn play_ret = gst_element_set_state(new_pipe, GST_STATE_PLAYING);
-    LOGI("gst_element_set_state PLAYING (gen=%u) returned: %d", gen, play_ret);
+    LOGI("gst_element_set_state PLAYING (slot=%d, gen=%u) returned: %d", slot, gen, play_ret);
 
-    pthread_mutex_lock(&pipeline_mutex);
-    if (current_pipeline != new_pipe || active_pipeline_gen != gen) {
+    pthread_mutex_lock(&s->pipeline_mutex);
+    if (s->current_pipeline != new_pipe || s->active_pipeline_gen != gen) {
         /* Superseded by stop or newer pipeline while set_state was in progress */
-        pthread_mutex_unlock(&pipeline_mutex);
+        pthread_mutex_unlock(&s->pipeline_mutex);
         gst_element_set_state(new_pipe, GST_STATE_NULL);
         gst_object_unref(new_pipe);
         return NULL;
     }
 
-    active_start_in_progress = FALSE;
+    s->active_start_in_progress = FALSE;
 
     if (play_ret == GST_STATE_CHANGE_FAILURE) {
-        LOGE("Failed to transition pipeline to PLAYING state (gen=%u)", gen);
+        LOGE("Failed to transition pipeline[slot=%d] to PLAYING state (gen=%u)", slot, gen);
 #ifndef GST_PLAYER_ONLY
-        active_app_src = NULL;
+        if (slot == 0) {
+            active_app_src = NULL;
+        }
 #endif
-        GstBus *fail_bus = current_bus;
-        GSource *fail_source = current_bus_source;
-        current_pipeline = NULL;
-        current_bus = NULL;
-        current_bus_source = NULL;
-        pthread_mutex_unlock(&pipeline_mutex);
+        GstBus *fail_bus = s->current_bus;
+        GSource *fail_source = s->current_bus_source;
+        s->current_pipeline = NULL;
+        s->current_bus = NULL;
+        s->current_bus_source = NULL;
+        pthread_mutex_unlock(&s->pipeline_mutex);
 
         gchar *detailed_err = NULL;
         if (fail_source != NULL) {
@@ -1071,7 +1275,7 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
         return result;
     }
 
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
     /* Drop local ref; current_pipeline retains ownership */
     gst_object_unref(new_pipe);
     return NULL; /* Success */
@@ -1083,26 +1287,31 @@ static jstring start_pipeline_internal(JNIEnv *env, jstring pipeline_desc, uint3
  */
 JNIEXPORT jstring JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeStartPipeline(JNIEnv *env, jobject thiz, jstring pipeline_desc) {
-    return start_pipeline_internal(env, pipeline_desc, 0, FALSE);
+    return start_pipeline_internal(env, 0, pipeline_desc, 0, FALSE);
 }
 
 #ifdef GST_PLAYER_ONLY
 JNIEXPORT jstring JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeStartPipelineWithGen(JNIEnv *env, jobject thiz, jstring pipeline_desc, jlong gen) {
-    return start_pipeline_internal(env, pipeline_desc, (uint32_t)gen, TRUE);
+    return start_pipeline_internal(env, 0, pipeline_desc, (uint32_t)gen, TRUE);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeStartPipelineForSlot(JNIEnv *env, jobject thiz, jint slot, jstring pipeline_desc, jlong gen) {
+    return start_pipeline_internal(env, sanitize_slot(slot), pipeline_desc, (uint32_t)gen, TRUE);
 }
 
 /*
  * On-demand 1Hz live stats query (called ONLY while log tray is open -> zero overhead when closed).
  * Returns "hasStats|rendered|dropped|posMs|width|height" or NULL if pipeline is inactive.
  */
-JNIEXPORT jstring JNICALL
-Java_com_example_gstreamer_GStreamerBridge_nativeGetLiveStats(JNIEnv *env, jobject thiz) {
-    pthread_mutex_lock(&pipeline_mutex);
-    GstElement *pipe = (current_pipeline != NULL && !active_start_in_progress)
-        ? GST_ELEMENT(gst_object_ref(current_pipeline))
+static jstring get_live_stats_for_slot_internal(JNIEnv *env, int slot) {
+    PlayerSlot *s = &player_slots[slot];
+    pthread_mutex_lock(&s->pipeline_mutex);
+    GstElement *pipe = (s->current_pipeline != NULL && !s->active_start_in_progress)
+        ? GST_ELEMENT(gst_object_ref(s->current_pipeline))
         : NULL;
-    pthread_mutex_unlock(&pipeline_mutex);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     if (pipe == NULL) {
         return NULL;
@@ -1136,9 +1345,9 @@ Java_com_example_gstreamer_GStreamerBridge_nativeGetLiveStats(JNIEnv *env, jobje
         if (sink_pad != NULL) {
             GstCaps *caps = gst_pad_get_current_caps(sink_pad);
             if (caps != NULL && gst_caps_get_size(caps) > 0) {
-                const GstStructure *s = gst_caps_get_structure(caps, 0);
-                gst_structure_get_int(s, "width", &width);
-                gst_structure_get_int(s, "height", &height);
+                const GstStructure *st = gst_caps_get_structure(caps, 0);
+                gst_structure_get_int(st, "width", &width);
+                gst_structure_get_int(st, "height", &height);
             }
             if (caps != NULL) gst_caps_unref(caps);
             gst_object_unref(sink_pad);
@@ -1152,6 +1361,16 @@ Java_com_example_gstreamer_GStreamerBridge_nativeGetLiveStats(JNIEnv *env, jobje
     g_snprintf(buf, sizeof(buf), "%d|%" G_GUINT64_FORMAT "|%" G_GUINT64_FORMAT "|%" G_GINT64_FORMAT "|%d|%d",
         has_stats ? 1 : 0, rendered, dropped, pos_ms, width, height);
     return (*env)->NewStringUTF(env, buf);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeGetLiveStats(JNIEnv *env, jobject thiz) {
+    return get_live_stats_for_slot_internal(env, 0);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeGetLiveStatsForSlot(JNIEnv *env, jobject thiz, jint slot) {
+    return get_live_stats_for_slot_internal(env, sanitize_slot(slot));
 }
 #endif
 
@@ -1180,15 +1399,16 @@ Java_com_example_gstreamer_GStreamerBridge_nativePushAppSrcBuffer(JNIEnv *env, j
  */
 JNIEXPORT jint JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeGetPipelineState(JNIEnv *env, jobject thiz) {
-    pthread_mutex_lock(&pipeline_mutex);
-    if (current_pipeline == NULL) {
-        pthread_mutex_unlock(&pipeline_mutex);
+    PlayerSlot *s = &player_slots[0];
+    pthread_mutex_lock(&s->pipeline_mutex);
+    if (s->current_pipeline == NULL) {
+        pthread_mutex_unlock(&s->pipeline_mutex);
         return 0;
     }
     GstState current = GST_STATE_NULL;
     GstState pending = GST_STATE_NULL;
-    gst_element_get_state(current_pipeline, &current, &pending, 0);
-    pthread_mutex_unlock(&pipeline_mutex);
+    gst_element_get_state(s->current_pipeline, &current, &pending, 0);
+    pthread_mutex_unlock(&s->pipeline_mutex);
 
     switch (current) {
         case GST_STATE_READY: return 1;
@@ -1517,6 +1737,21 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
             on_native_first_frame_mid = NULL;
+        }
+        on_native_slot_message_mid = (*env)->GetStaticMethodID(env, gstreamer_bridge_class, "onNativeSlotMessage", "(IJLjava/lang/String;Z)V");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            on_native_slot_message_mid = NULL;
+        }
+        on_native_slot_state_changed_mid = (*env)->GetStaticMethodID(env, gstreamer_bridge_class, "onNativeSlotStateChanged", "(IJLjava/lang/String;)V");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            on_native_slot_state_changed_mid = NULL;
+        }
+        on_native_slot_first_frame_mid = (*env)->GetStaticMethodID(env, gstreamer_bridge_class, "onNativeSlotFirstFrame", "(IJ)V");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            on_native_slot_first_frame_mid = NULL;
         }
 #endif
         LOGI("JNI_OnLoad: Cached GStreamerBridge class & method IDs");

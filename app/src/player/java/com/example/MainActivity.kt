@@ -29,6 +29,7 @@ class MainActivity : Activity() {
         internal const val PREFS_NAME = "gst_player_pipelines"
         private const val KEY_PREFIX = "pipeline_"
         private const val KEY_LAST_PLAYED = "last_played_pipeline"
+        private const val KEY_LAST_PLAYED_ALT = "last_played_alt_pipeline"
         internal const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         internal const val KEY_LAST_BOOT_STATUS = "last_boot_status"
         private const val ROW_COUNT = 5
@@ -133,8 +134,24 @@ class MainActivity : Activity() {
                                 "Please enter a GStreamer pipeline before pressing Start."
                             )
                         } else {
-                            prefs.edit().putString(KEY_LAST_PLAYED, pipeline).apply()
-                            launchPlayer(pipeline)
+                            val altIndex = when (index) {
+                                0 -> 1
+                                1 -> 0
+                                2 -> 0
+                                3 -> 4
+                                else -> 3
+                            }
+                            val altPipeline = editTexts[altIndex]?.text?.toString()
+                                ?.replace("\r", " ")
+                                ?.replace("\n", " ")
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: DEFAULT_PIPELINES[altIndex]
+                            prefs.edit()
+                                .putString(KEY_LAST_PLAYED, pipeline)
+                                .putString(KEY_LAST_PLAYED_ALT, altPipeline)
+                                .apply()
+                            launchPlayer(pipeline, altPipeline)
                         }
                     } catch (t: Throwable) {
                         CrashGuard.showErrorDialog(this@MainActivity, "Start Error", t)
@@ -203,9 +220,10 @@ class MainActivity : Activity() {
 
         if (!hasPendingCrash && savedInstanceState == null) {
             val lastPlayed = prefs.getString(KEY_LAST_PLAYED, null)?.trim()
+            val lastPlayedAlt = prefs.getString(KEY_LAST_PLAYED_ALT, null)?.trim().orEmpty()
             if (!lastPlayed.isNullOrEmpty()) {
                 try {
-                    launchPlayer(lastPlayed)
+                    launchPlayer(lastPlayed, lastPlayedAlt)
                 } catch (t: Throwable) {
                     CrashGuard.showErrorDialog(this, "Auto-Start Error", t)
                 }
@@ -213,9 +231,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun launchPlayer(pipeline: String) {
+    private fun launchPlayer(pipeline: String, altPipeline: String = "") {
         val intent = Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
+            if (altPipeline.isNotEmpty() && altPipeline != pipeline) {
+                putExtra(PlayerActivity.EXTRA_ALT_PIPELINE, altPipeline)
+            }
         }
         startActivity(intent)
     }

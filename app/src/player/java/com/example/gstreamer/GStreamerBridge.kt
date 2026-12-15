@@ -9,15 +9,15 @@ import java.util.concurrent.atomic.AtomicLong
 
 object GStreamerBridge {
     private const val TAG = "GStreamerPlayer"
+    const val SLOT_COUNT = 2
+    private const val GEN_MASK = 0x7FFFFFFFL
 
     private external fun nativeCheckGStreamerInit(): Boolean
-    private external fun nativeSetSurface(surface: Surface)
-    private external fun nativeClearSurface()
-    private external fun nativeStartPipeline(pipelineDesc: String): String?
-    private external fun nativeStopPipeline()
-    private external fun nativeStartPipelineWithGen(pipelineDesc: String, gen: Long): String?
-    private external fun nativeStopPipelineWithGen(gen: Long)
-    private external fun nativeGetLiveStats(): String?
+    private external fun nativeSetSurfaceForSlot(slot: Int, surface: Surface)
+    private external fun nativeClearSurfaceForSlot(slot: Int)
+    private external fun nativeStartPipelineForSlot(slot: Int, pipelineDesc: String, gen: Long): String?
+    private external fun nativeStopPipelineForSlot(slot: Int, gen: Long)
+    private external fun nativeGetLiveStatsForSlot(slot: Int): String?
 
     // Separate cached pool so a blocked network start (e.g., unreachable tcpclientsrc) never wedges stop/switch
     private val workerPool = Executors.newCachedThreadPool()
@@ -25,7 +25,8 @@ object GStreamerBridge {
 
     private val sessionSeq = AtomicLong(0L)
     private val activeSessionId = AtomicLong(0L)
-    private val pipelineOpGen = AtomicLong(0L)
+    private val slotOpGens = Array(SLOT_COUNT) { AtomicLong(0L) }
+    private val cachedSurfaces = arrayOfNulls<Surface>(SLOT_COUNT)
 
     @Volatile
     private var nativeLoaded = false
@@ -36,19 +37,23 @@ object GStreamerBridge {
     @Volatile
     private var loadError: String? = null
 
-    @Volatile
-    private var cachedSurface: Surface? = null
-
     interface SessionListener {
-        fun onLog(message: String, isError: Boolean)
-        fun onError(message: String)
-        fun onStateChanged(stateName: String)
-        fun onEos()
-        fun onFirstFrame()
+        fun onLog(slot: Int, gen: Long, message: String, isError: Boolean)
+        fun onError(slot: Int, gen: Long, message: String)
+        fun onStateChanged(slot: Int, gen: Long, stateName: String)
+        fun onEos(slot: Int, gen: Long)
+        fun onFirstFrame(slot: Int, gen: Long)
     }
 
     @Volatile
     private var activeListener: SessionListener? = null
+
+    private fun sanitizeSlot(slot: Int): Int = if (slot in 0 until SLOT_COUNT) slot else 0
+
+    private fun nextSlotGen(slot: Int): Long {
+        val raw = slotOpGens[slot].incrementAndGet() and GEN_MASK
+        return if (raw == 0L) slotOpGens[slot].incrementAndGet() and GEN_MASK else raw
+    }
 
     fun createSession(listener: SessionListener): Long {
         val id = sessionSeq.incrementAndGet()
@@ -69,30 +74,48 @@ object GStreamerBridge {
 
     @JvmStatic
     fun onNativeMessage(message: String, isError: Boolean) {
+        onNativeSlotMessage(0, slotOpGens[0].get() and GEN_MASK, message, isError)
+    }
+
+    @JvmStatic
+    fun onNativeStateChanged(stateName: String) {
+        onNativeSlotStateChanged(0, slotOpGens[0].get() and GEN_MASK, stateName)
+    }
+
+    @JvmStatic
+    fun onNativeFirstFrame() {
+        onNativeSlotFirstFrame(0, slotOpGens[0].get() and GEN_MASK)
+    }
+
+    @JvmStatic
+    fun onNativeSlotMessage(slot: Int, gen: Long, message: String, isError: Boolean) {
+        val safeSlot = sanitizeSlot(slot)
         val listener = activeListener
         if (isError) {
-            Log.e(TAG, message)
-            listener?.onLog(message, true)
-            listener?.onError(message)
+            Log.e(TAG, "[slot=$safeSlot] $message")
+            listener?.onLog(safeSlot, gen, message, true)
+            listener?.onError(safeSlot, gen, message)
         } else {
-            Log.i(TAG, message)
-            listener?.onLog(message, false)
+            Log.i(TAG, "[slot=$safeSlot] $message")
+            listener?.onLog(safeSlot, gen, message, false)
             if (message.contains("EOS")) {
-                listener?.onEos()
+                listener?.onEos(safeSlot, gen)
             }
         }
     }
 
     @JvmStatic
-    fun onNativeStateChanged(stateName: String) {
-        Log.i(TAG, "Pipeline state: $stateName")
-        activeListener?.onStateChanged(stateName)
+    fun onNativeSlotStateChanged(slot: Int, gen: Long, stateName: String) {
+        val safeSlot = sanitizeSlot(slot)
+        Log.i(TAG, "Pipeline[slot=$safeSlot] state: $stateName")
+        activeListener?.onStateChanged(safeSlot, gen, stateName)
     }
 
     @JvmStatic
-    fun onNativeFirstFrame() {
-        Log.i(TAG, "First video frame rendered")
-        activeListener?.onFirstFrame()
+    fun onNativeSlotFirstFrame(slot: Int, gen: Long) {
+        val safeSlot = sanitizeSlot(slot)
+        Log.i(TAG, "First video frame rendered [slot=$safeSlot, gen=$gen]")
+        activeListener?.onFirstFrame(safeSlot, gen)
     }
 
     private fun ensureInitialized(context: Context): String? {
@@ -142,42 +165,52 @@ object GStreamerBridge {
         val appCtx = context.applicationContext
         workerPool.execute {
             ensureInitialized(appCtx)
-            val surf = cachedSurface
-            if (nativeLoaded && gstInitialized && surf != null && surf.isValid) {
-                try {
-                    nativeSetSurface(surf)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "Failed to bind cached surface", t)
+            if (nativeLoaded && gstInitialized) {
+                for (slot in 0 until SLOT_COUNT) {
+                    val surf = synchronized(cachedSurfaces) { cachedSurfaces[slot] }
+                    if (surf != null && surf.isValid) {
+                        try {
+                            nativeSetSurfaceForSlot(slot, surf)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Failed to bind cached surface for slot $slot", t)
+                        }
+                    }
                 }
             }
         }
     }
 
-    fun setSurface(sessionId: Long, surface: Surface) {
+    fun setSurface(sessionId: Long, slot: Int, surface: Surface) {
         if (!isSessionActive(sessionId)) return
-        cachedSurface = surface
+        val safeSlot = sanitizeSlot(slot)
+        synchronized(cachedSurfaces) {
+            cachedSurfaces[safeSlot] = surface
+        }
         workerPool.execute {
             if (!isSessionActive(sessionId)) return@execute
             if (nativeLoaded && gstInitialized && surface.isValid) {
                 try {
-                    nativeSetSurface(surface)
+                    nativeSetSurfaceForSlot(safeSlot, surface)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "nativeSetSurface failed", t)
+                    Log.e(TAG, "nativeSetSurfaceForSlot($safeSlot) failed", t)
                 }
             }
         }
     }
 
-    fun clearSurface(sessionId: Long) {
+    fun clearSurface(sessionId: Long, slot: Int) {
         if (!isSessionActive(sessionId)) return
-        cachedSurface = null
+        val safeSlot = sanitizeSlot(slot)
+        synchronized(cachedSurfaces) {
+            cachedSurfaces[safeSlot] = null
+        }
         workerPool.execute {
             if (!isSessionActive(sessionId)) return@execute
             if (nativeLoaded && gstInitialized) {
                 try {
-                    nativeClearSurface()
+                    nativeClearSurfaceForSlot(safeSlot)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "nativeClearSurface failed", t)
+                    Log.e(TAG, "nativeClearSurfaceForSlot($safeSlot) failed", t)
                 }
             }
         }
@@ -185,90 +218,102 @@ object GStreamerBridge {
 
     fun startPipeline(
         sessionId: Long,
+        slot: Int,
         context: Context,
         pipelineDesc: String,
-        onResult: (String?) -> Unit
-    ) {
-        if (!isSessionActive(sessionId)) return
-        val opGen = pipelineOpGen.incrementAndGet()
+        onResult: (Long, String?) -> Unit
+    ): Long {
+        if (!isSessionActive(sessionId)) return 0L
+        val safeSlot = sanitizeSlot(slot)
+        val opGen = nextSlotGen(safeSlot)
         val appCtx = context.applicationContext
 
         workerPool.execute {
-            if (!isSessionActive(sessionId) || pipelineOpGen.get() != opGen) return@execute
+            if (!isSessionActive(sessionId) || (slotOpGens[safeSlot].get() and GEN_MASK) != opGen) return@execute
 
             val initErr = ensureInitialized(appCtx)
             if (initErr != null) {
-                if (isSessionActive(sessionId) && pipelineOpGen.get() == opGen) {
-                    onResult(initErr)
+                if (isSessionActive(sessionId) && (slotOpGens[safeSlot].get() and GEN_MASK) == opGen) {
+                    onResult(opGen, initErr)
                 }
                 return@execute
             }
 
-            if (!isSessionActive(sessionId) || pipelineOpGen.get() != opGen) return@execute
+            if (!isSessionActive(sessionId) || (slotOpGens[safeSlot].get() and GEN_MASK) != opGen) return@execute
 
             try {
-                val surf = cachedSurface
+                val surf = synchronized(cachedSurfaces) { cachedSurfaces[safeSlot] }
                 if (surf != null && surf.isValid) {
-                    nativeSetSurface(surf)
+                    nativeSetSurfaceForSlot(safeSlot, surf)
                 }
-                val err = nativeStartPipelineWithGen(pipelineDesc, opGen)
-                if (isSessionActive(sessionId) && pipelineOpGen.get() == opGen) {
-                    onResult(err)
+                val err = nativeStartPipelineForSlot(safeSlot, pipelineDesc, opGen)
+                if (isSessionActive(sessionId) && (slotOpGens[safeSlot].get() and GEN_MASK) == opGen) {
+                    onResult(opGen, err)
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "nativeStartPipelineWithGen failed", t)
-                if (isSessionActive(sessionId) && pipelineOpGen.get() == opGen) {
-                    onResult("Pipeline error: ${t.message}")
+                Log.e(TAG, "nativeStartPipelineForSlot($safeSlot) failed", t)
+                if (isSessionActive(sessionId) && (slotOpGens[safeSlot].get() and GEN_MASK) == opGen) {
+                    onResult(opGen, "Pipeline error: ${t.message}")
                 }
             }
         }
+        return opGen
     }
 
-    fun stopPipeline(sessionId: Long) {
-        if (!isSessionActive(sessionId)) return
-        val opGen = pipelineOpGen.incrementAndGet()
+    fun stopPipeline(sessionId: Long, slot: Int): Long {
+        if (!isSessionActive(sessionId)) return 0L
+        val safeSlot = sanitizeSlot(slot)
+        val opGen = nextSlotGen(safeSlot)
         workerPool.execute {
             if (nativeLoaded && gstInitialized) {
                 try {
-                    nativeStopPipelineWithGen(opGen)
+                    nativeStopPipelineForSlot(safeSlot, opGen)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "nativeStopPipelineWithGen failed", t)
+                    Log.e(TAG, "nativeStopPipelineForSlot($safeSlot) failed", t)
                 }
             }
         }
+        return opGen
     }
 
     fun stopAndDetachSession(sessionId: Long) {
         if (!isSessionActive(sessionId)) return
-        val opGen = pipelineOpGen.incrementAndGet()
-        cachedSurface = null
+        val stopGens = LongArray(SLOT_COUNT) { slot -> nextSlotGen(slot) }
+        synchronized(cachedSurfaces) {
+            for (slot in 0 until SLOT_COUNT) {
+                cachedSurfaces[slot] = null
+            }
+        }
         activeListener = null
         activeSessionId.compareAndSet(sessionId, 0L)
         workerPool.execute {
             if (nativeLoaded && gstInitialized) {
-                try {
-                    if (activeSessionId.get() == 0L && pipelineOpGen.get() == opGen) {
-                        nativeClearSurface()
+                for (slot in 0 until SLOT_COUNT) {
+                    try {
+                        if (activeSessionId.get() == 0L && (slotOpGens[slot].get() and GEN_MASK) == stopGens[slot]) {
+                            nativeClearSurfaceForSlot(slot)
+                        }
+                        nativeStopPipelineForSlot(slot, stopGens[slot])
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "stopAndDetachSession(slot=$slot) failed", t)
                     }
-                    nativeStopPipelineWithGen(opGen)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "stopAndDetachSession failed", t)
                 }
             }
         }
     }
 
-    fun getLiveStats(sessionId: Long, onResult: (String?) -> Unit) {
+    fun getLiveStats(sessionId: Long, slot: Int, onResult: (String?) -> Unit) {
         if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized) return
+        val safeSlot = sanitizeSlot(slot)
         workerPool.execute {
             if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized) return@execute
             try {
-                val stats = nativeGetLiveStats()
+                val stats = nativeGetLiveStatsForSlot(safeSlot)
                 if (isSessionActive(sessionId)) {
                     onResult(stats)
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "nativeGetLiveStats failed", t)
+                Log.w(TAG, "nativeGetLiveStatsForSlot($safeSlot) failed", t)
             }
         }
     }
