@@ -5,8 +5,12 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.net.http.SslError
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +30,14 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -50,6 +62,7 @@ class PlayerActivity : Activity() {
         private const val MAX_LOG_LINES = 400
         private const val TRAY_ANIM_MS = 220L
         private const val LIVE_STATS_INTERVAL_MS = 1_000L
+        private const val DEFAULT_LOWER_THIRD_URL = "https://verseviewserver.onrender.com/obs/2"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -88,9 +101,15 @@ class PlayerActivity : Activity() {
     private lateinit var statusHeader: LinearLayout
     private lateinit var statusTitleView: TextView
     private lateinit var statusDetailView: TextView
+    private lateinit var ltToggleButton: Button
     private lateinit var liveStatsView: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var logTextView: TextView
+
+    private var lowerThirdWebView: WebView? = null
+    private var lowerThirdEnabled = false
+    private var lowerThirdLoaded = false
+    private val touchHitLocation = IntArray(2)
 
     private var baseHeaderPadH = 0
     private var baseHeaderPadV = 0
@@ -301,11 +320,21 @@ class PlayerActivity : Activity() {
             }
 
             statusHeader = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 setPadding(baseHeaderPadH, baseHeaderPadV, baseHeaderPadH, baseHeaderPadV)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val statusTextColumn = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
                 )
             }
 
@@ -336,8 +365,36 @@ class PlayerActivity : Activity() {
                 }
             }
 
-            statusHeader.addView(statusTitleView)
-            statusHeader.addView(statusDetailView)
+            statusTextColumn.addView(statusTitleView)
+            statusTextColumn.addView(statusDetailView)
+
+            ltToggleButton = Button(this).apply {
+                text = "LT: OFF"
+                isAllCaps = false
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                isFocusable = true
+                minHeight = (40 * density).toInt()
+                minWidth = (84 * density).toInt()
+                setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
+                setTextColor(createOverlayButtonTextColors())
+                background = createOverlayButtonBackground(density, active = false)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = (12 * density).toInt()
+                }
+                setOnClickListener {
+                    toggleLowerThird()
+                    if (!isEffectivelyExpanded() && hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled) {
+                        showOverlayOnUserInput()
+                    }
+                }
+            }
+
+            statusHeader.addView(statusTextColumn)
+            statusHeader.addView(ltToggleButton)
 
             liveStatsView = TextView(this).apply {
                 typeface = Typeface.MONOSPACE
@@ -740,6 +797,190 @@ class PlayerActivity : Activity() {
             }
         }
         syncLiveStatsVisibilityAndPolling()
+        if (trayContainer.visibility == View.VISIBLE && ::ltToggleButton.isInitialized && !ltToggleButton.hasFocus()) {
+            ltToggleButton.requestFocus()
+        }
+    }
+
+    private fun toggleLowerThird() {
+        setLowerThirdVisible(!lowerThirdEnabled)
+    }
+
+    private fun setLowerThirdVisible(visible: Boolean) {
+        if (isClosing || isFinishing || isDestroyed) return
+        if (visible) {
+            val webView = ensureLowerThirdWebView() ?: return
+            lowerThirdEnabled = true
+            if (!lowerThirdLoaded) {
+                lowerThirdLoaded = true
+                appendLogLine("[LT] Loading: $DEFAULT_LOWER_THIRD_URL")
+                webView.loadUrl(DEFAULT_LOWER_THIRD_URL)
+            } else {
+                appendLogLine("[LT] Shown")
+            }
+            webView.visibility = View.VISIBLE
+            trayContainer.bringToFront()
+        } else {
+            lowerThirdEnabled = false
+            lowerThirdWebView?.visibility = View.GONE
+            appendLogLine("[LT] Hidden")
+        }
+        updateLowerThirdButtonUi()
+    }
+
+    private fun ensureLowerThirdWebView(): WebView? {
+        lowerThirdWebView?.let { return it }
+        return try {
+            val webView = WebView(this).apply {
+                setBackgroundColor(Color.TRANSPARENT)
+                isFocusable = false
+                isFocusableInTouchMode = false
+                isClickable = false
+                isLongClickable = false
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                visibility = View.GONE
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    mediaPlaybackRequiresUserGesture = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (!isClosing && !isFinishing && !isDestroyed) {
+                            appendLogLine("[LT] Loaded: ${url ?: DEFAULT_LOWER_THIRD_URL}")
+                        }
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        super.onReceivedError(view, request, error)
+                        if (request?.isForMainFrame == true && !isClosing && !isFinishing && !isDestroyed) {
+                            val desc = error?.description?.toString() ?: "unknown error"
+                            appendLogLine("[LT] Load error: $desc")
+                        }
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        super.onReceivedHttpError(view, request, errorResponse)
+                        if (request?.isForMainFrame == true && !isClosing && !isFinishing && !isDestroyed) {
+                            val code = errorResponse?.statusCode ?: -1
+                            appendLogLine("[LT] HTTP error: $code")
+                        }
+                    }
+
+                    override fun onReceivedSslError(
+                        view: WebView?,
+                        handler: SslErrorHandler?,
+                        error: SslError?
+                    ) {
+                        if (!isClosing && !isFinishing && !isDestroyed) {
+                            appendLogLine("[LT] SSL error (${error?.primaryError ?: -1}): ${error?.url ?: DEFAULT_LOWER_THIRD_URL}")
+                        }
+                        super.onReceivedSslError(view, handler, error)
+                    }
+                }
+            }
+            val trayIndex = rootLayout.indexOfChild(trayContainer)
+            if (trayIndex >= 0) {
+                rootLayout.addView(webView, trayIndex)
+            } else {
+                rootLayout.addView(webView)
+                trayContainer.bringToFront()
+            }
+            lowerThirdWebView = webView
+            webView
+        } catch (t: Throwable) {
+            appendLogLine("[LT] WebView unavailable: ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    private fun updateLowerThirdButtonUi() {
+        if (!::ltToggleButton.isInitialized) return
+        ltToggleButton.text = if (lowerThirdEnabled) "LT: ON" else "LT: OFF"
+        ltToggleButton.background = createOverlayButtonBackground(resources.displayMetrics.density, lowerThirdEnabled)
+    }
+
+    private fun createOverlayButtonBackground(density: Float, active: Boolean): StateListDrawable {
+        val radius = 6 * density
+        val strokeFocused = (2 * density).toInt()
+        val strokeNormal = (1 * density).toInt()
+
+        val pressed = GradientDrawable().apply {
+            setColor(Color.parseColor("#FFFF9100"))
+            setStroke(strokeFocused, Color.WHITE)
+            cornerRadius = radius
+        }
+        val focused = GradientDrawable().apply {
+            setColor(if (active) Color.parseColor("#FF00E676") else Color.parseColor("#FFFFD600"))
+            setStroke(strokeFocused, Color.WHITE)
+            cornerRadius = radius
+        }
+        val normal = GradientDrawable().apply {
+            setColor(if (active) Color.parseColor("#FF00A152") else Color.parseColor("#CC3A3A3A"))
+            setStroke(strokeNormal, Color.parseColor(if (active) "#FF69F0AE" else "#FF888888"))
+            cornerRadius = radius
+        }
+
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun createOverlayButtonTextColors(): ColorStateList {
+        val states = arrayOf(
+            intArrayOf(android.R.attr.state_pressed),
+            intArrayOf(android.R.attr.state_focused),
+            intArrayOf()
+        )
+        val colors = intArrayOf(
+            Color.BLACK,
+            Color.BLACK,
+            Color.WHITE
+        )
+        return ColorStateList(states, colors)
+    }
+
+    private fun isTouchInsideView(view: View, rawX: Float, rawY: Float): Boolean {
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return false
+        view.getLocationOnScreen(touchHitLocation)
+        val left = touchHitLocation[0].toFloat()
+        val top = touchHitLocation[1].toFloat()
+        return rawX >= left && rawX <= left + view.width && rawY >= top && rawY <= top + view.height
+    }
+
+    private fun destroyLowerThirdWebView() {
+        val wv = lowerThirdWebView ?: return
+        lowerThirdWebView = null
+        lowerThirdEnabled = false
+        lowerThirdLoaded = false
+        try {
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.removeAllViews()
+            wv.destroy()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun expandTrayAnimated() {
@@ -844,6 +1085,12 @@ class PlayerActivity : Activity() {
                 dragMode = DragMode.NONE
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+
+                if (isOverlayVisible() && ::ltToggleButton.isInitialized &&
+                    isTouchInsideView(ltToggleButton, ev.rawX, ev.rawY)
+                ) {
+                    return super.dispatchTouchEvent(ev)
+                }
 
                 val expanded = isEffectivelyExpanded()
                 if (!expanded) {
@@ -1057,6 +1304,7 @@ class PlayerActivity : Activity() {
         super.onResume()
         CrashGuard.setActiveActivity(this)
         acquireWifiLock()
+        lowerThirdWebView?.onResume()
         syncLiveStatsVisibilityAndPolling()
     }
 
@@ -1064,6 +1312,7 @@ class PlayerActivity : Activity() {
         CrashGuard.setActiveActivity(null)
         releaseWifiLock()
         stopLiveStatsPolling()
+        lowerThirdWebView?.onPause()
         if (isFinishing) {
             closeSessionOnce()
         }
@@ -1114,6 +1363,7 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         closeSessionOnce()
+        destroyLowerThirdWebView()
         super.onDestroy()
     }
 }
