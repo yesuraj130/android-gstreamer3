@@ -7,21 +7,25 @@ import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.ImageReader
 import android.net.http.SslError
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.SurfaceControl
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
@@ -78,8 +82,32 @@ class PlayerActivity : Activity() {
     private var usingAltPipeline = false
     private var pipeline: String = ""
 
-    private val surfaceViews = arrayOfNulls<SurfaceView>(GStreamerBridge.SLOT_COUNT)
-    private val surfaceReady = BooleanArray(GStreamerBridge.SLOT_COUNT)
+    private class DummySurfaceHolder(
+        private val reader: ImageReader?,
+        private val surfaceTexture: SurfaceTexture?,
+        val surface: Surface
+    ) {
+        @Volatile
+        private var released = false
+
+        fun release() {
+            if (released) return
+            released = true
+            try {
+                if (reader != null) {
+                    reader.setOnImageAvailableListener(null, null)
+                    reader.close()
+                } else {
+                    surface.release()
+                    surfaceTexture?.release()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private lateinit var surfaceView: SurfaceView
+    private var surfaceReady = false
     private var activeSlot: Int = 0
     private var activeOpGen: Long = 0L
     private var initialLaunchStarted = false
@@ -91,6 +119,10 @@ class PlayerActivity : Activity() {
     private var pendingHandoffPipeline: String = ""
     private var pendingHandoffUsingAlt: Boolean = false
     private var pendingHandoffStartMs: Long = 0L
+    private var handoffPromoting = false
+    private var pendingDummySurface: DummySurfaceHolder? = null
+    private var dummyDrainThread: HandlerThread? = null
+    private var dummyDrainHandler: Handler? = null
 
     private var isClosing = false
 
@@ -180,7 +212,7 @@ class PlayerActivity : Activity() {
                 mainHandler.postDelayed(this, 1_000L)
             } else {
                 reconnectScheduled = false
-                if (surfaceReady[activeSlot]) {
+                if (surfaceReady) {
                     launchPipeline(isRetry = true)
                 }
             }
@@ -189,7 +221,7 @@ class PlayerActivity : Activity() {
 
     private val handoffTimeoutRunnable = Runnable {
         if (isClosing || isFinishing || isDestroyed) return@Runnable
-        if (pendingHandoffSlot >= 0) {
+        if (pendingHandoffSlot >= 0 && !handoffPromoting) {
             fallbackHandoffToBreakBeforeMake("timed out after ${HANDOFF_TIMEOUT_MS}ms waiting for first frame")
         }
     }
@@ -263,7 +295,9 @@ class PlayerActivity : Activity() {
                         if (isClosing || isFinishing || isDestroyed) return@post
                         when {
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen -> {
-                                fallbackHandoffToBreakBeforeMake(message)
+                                if (!handoffPromoting) {
+                                    fallbackHandoffToBreakBeforeMake(message)
+                                }
                             }
                             slot == activeSlot && gen == activeOpGen -> {
                                 scheduleReconnect(message)
@@ -286,7 +320,9 @@ class PlayerActivity : Activity() {
                         if (isClosing || isFinishing || isDestroyed) return@post
                         when {
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen -> {
-                                fallbackHandoffToBreakBeforeMake("Stream ended (EOS)")
+                                if (!handoffPromoting) {
+                                    fallbackHandoffToBreakBeforeMake("Stream ended (EOS)")
+                                }
                             }
                             slot == activeSlot && gen == activeOpGen -> {
                                 scheduleReconnect("Stream ended (EOS)")
@@ -300,7 +336,9 @@ class PlayerActivity : Activity() {
                         if (isClosing || isFinishing || isDestroyed) return@post
                         when {
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen -> {
-                                promotePendingHandoff(slot, gen)
+                                if (!handoffPromoting) {
+                                    promotePendingHandoff(slot, gen)
+                                }
                             }
                             slot == activeSlot && gen == activeOpGen -> {
                                 handleFirstFrameRendered()
@@ -320,9 +358,7 @@ class PlayerActivity : Activity() {
                 )
             }
 
-            for (slot in 0 until GStreamerBridge.SLOT_COUNT) {
-                surfaceViews[slot] = createVideoSurfaceView(slot)
-            }
+            surfaceView = createVideoSurfaceView()
 
             // Build top status bar + full-height CMD log notification-style tray
             trayContainer = LinearLayout(this).apply {
@@ -490,17 +526,9 @@ class PlayerActivity : Activity() {
             trayContainer.addView(liveStatsView)
             trayContainer.addView(logScrollView)
 
-            for (slot in 0 until GStreamerBridge.SLOT_COUNT) {
-                surfaceViews[slot]?.let { rootLayout.addView(it) }
-            }
+            rootLayout.addView(surfaceView)
             rootLayout.addView(trayContainer)
             trayContainer.bringToFront()
-
-            rootLayout.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
-                    applySurfaceOrdering()
-                }
-            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 rootLayout.setOnApplyWindowInsetsListener { _, insets ->
@@ -517,7 +545,6 @@ class PlayerActivity : Activity() {
 
             setContentView(rootLayout)
             enableFullScreenOverNotch()
-            applySurfaceOrdering()
             refreshTrayUi(autoHideIfPlaying = false)
         } catch (t: Throwable) {
             CrashGuard.showErrorDialog(this, "Player Startup Error", t) {
@@ -556,9 +583,6 @@ class PlayerActivity : Activity() {
         trayContainer.bringToFront()
         rootLayout.requestLayout()
         rootLayout.invalidate()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            rootLayout.post { applySurfaceOrdering() }
-        }
     }
 
     private fun animateTrayHeight(fromPx: Int, toPx: Int, onEnd: () -> Unit) {
@@ -715,37 +739,25 @@ class PlayerActivity : Activity() {
         }
     }
 
-    private fun createVideoSurfaceView(slot: Int): SurfaceView {
-        val initialLp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || slot == activeSlot) {
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        } else {
-            val w = resources.displayMetrics.widthPixels.coerceAtLeast(1)
-            val h = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-            FrameLayout.LayoutParams(w, h).apply {
-                leftMargin = w
-            }
-        }
+    private fun createVideoSurfaceView(): SurfaceView {
         return SurfaceView(this).apply {
             setZOrderOnTop(false)
             setZOrderMediaOverlay(false)
-            layoutParams = initialLp
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
                     try {
-                        surfaceReady[slot] = true
-                        if (slot == activeSlot) {
-                            val frame = holder.surfaceFrame
-                            if (frame != null && frame.width() > 0 && frame.height() > 0) {
-                                surfaceWidth = frame.width()
-                                surfaceHeight = frame.height()
-                            }
+                        surfaceReady = true
+                        val frame = holder.surfaceFrame
+                        if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                            surfaceWidth = frame.width()
+                            surfaceHeight = frame.height()
                         }
-                        GStreamerBridge.setSurface(sessionId, slot, holder.surface)
-                        applySurfaceOrdering()
-                        if (slot == activeSlot && !initialLaunchStarted && !reconnectScheduled) {
+                        GStreamerBridge.setSurface(sessionId, activeSlot, holder.surface)
+                        if (!initialLaunchStarted && !reconnectScheduled) {
                             initialLaunchStarted = true
                             launchPipeline(isRetry = false)
                         }
@@ -756,9 +768,7 @@ class PlayerActivity : Activity() {
 
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                     try {
-                        if (slot == activeSlot && width > 0 && height > 0 &&
-                            (width != surfaceWidth || height != surfaceHeight)
-                        ) {
+                        if (width > 0 && height > 0 && (width != surfaceWidth || height != surfaceHeight)) {
                             val hadPrev = surfaceWidth > 0 && surfaceHeight > 0
                             surfaceWidth = width
                             surfaceHeight = height
@@ -769,80 +779,54 @@ class PlayerActivity : Activity() {
                                 )
                             }
                         }
-                        GStreamerBridge.setSurface(sessionId, slot, holder.surface)
-                        applySurfaceOrdering()
+                        if (!handoffPromoting) {
+                            GStreamerBridge.setSurface(sessionId, activeSlot, holder.surface)
+                        }
                     } catch (t: Throwable) {
                         CrashGuard.showErrorDialog(this@PlayerActivity, "Surface Update Error", t)
                     }
                 }
 
                 override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    surfaceReady[slot] = false
+                    surfaceReady = false
+                    cancelPendingHandoff(stopStandby = true)
+                    cancelPendingTimers()
                     try {
-                        GStreamerBridge.clearSurface(sessionId, slot)
+                        GStreamerBridge.clearSurface(sessionId, activeSlot)
                     } catch (_: Throwable) {
-                    }
-                    if (slot == pendingHandoffSlot) {
-                        cancelPendingHandoff(stopStandby = true)
-                    } else if (slot == activeSlot) {
-                        cancelPendingTimers()
                     }
                 }
             })
         }
     }
 
-    private fun applySurfaceOrdering() {
-        if (!::rootLayout.isInitialized) return
-        val standbySlot = 1 - activeSlot
-        val activeView = surfaceViews[activeSlot]
-        val standbyView = surfaceViews[standbySlot]
+    private fun ensureDummyDrainHandler(): Handler {
+        dummyDrainHandler?.let { return it }
+        val thread = HandlerThread("GstDummySurfaceDrain").apply { start() }
+        val handler = Handler(thread.looper)
+        dummyDrainThread = thread
+        dummyDrainHandler = handler
+        return handler
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun createDummyPreRollSurface(): DummySurfaceHolder? {
+        return try {
+            val drainHandler = ensureDummyDrainHandler()
+            val reader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 3)
+            reader.setOnImageAvailableListener({ r ->
+                try {
+                    r.acquireLatestImage()?.close()
+                } catch (_: Throwable) {
+                }
+            }, drainHandler)
+            DummySurfaceHolder(reader = reader, surfaceTexture = null, surface = reader.surface)
+        } catch (_: Throwable) {
             try {
-                val activeSc = activeView?.surfaceControl
-                val standbySc = standbyView?.surfaceControl
-                val tx = SurfaceControl.Transaction()
-                var hasOps = false
-                if (activeSc != null && activeSc.isValid) {
-                    tx.setLayer(activeSc, -1)
-                    tx.setVisibility(activeSc, true)
-                    hasOps = true
-                }
-                if (standbySc != null && standbySc.isValid) {
-                    tx.setLayer(standbySc, -2)
-                    tx.setVisibility(standbySc, pendingHandoffSlot == standbySlot)
-                    hasOps = true
-                }
-                if (hasOps) {
-                    tx.apply()
-                }
-                tx.close()
+                val st = SurfaceTexture(0)
+                st.setDefaultBufferSize(64, 64)
+                DummySurfaceHolder(reader = null, surfaceTexture = st, surface = Surface(st))
             } catch (_: Throwable) {
-            }
-        } else {
-            val w = rootLayout.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
-            val h = rootLayout.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
-            activeView?.let { v ->
-                val lp = v.layoutParams as FrameLayout.LayoutParams
-                if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
-                    lp.height != FrameLayout.LayoutParams.MATCH_PARENT ||
-                    lp.leftMargin != 0
-                ) {
-                    lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-                    lp.height = FrameLayout.LayoutParams.MATCH_PARENT
-                    lp.leftMargin = 0
-                    v.layoutParams = lp
-                }
-            }
-            standbyView?.let { v ->
-                val lp = v.layoutParams as FrameLayout.LayoutParams
-                if (lp.width != w || lp.height != h || lp.leftMargin != w) {
-                    lp.width = w
-                    lp.height = h
-                    lp.leftMargin = w
-                    v.layoutParams = lp
-                }
+                null
             }
         }
     }
@@ -869,7 +853,12 @@ class PlayerActivity : Activity() {
         refreshTrayUi(autoHideIfPlaying = false)
 
         val slot = activeSlot
-        val opGen = GStreamerBridge.startPipeline(sessionId, slot, this, pipeline) { gen, err ->
+        val liveSurface = if (surfaceReady && ::surfaceView.isInitialized && surfaceView.holder.surface.isValid) {
+            surfaceView.holder.surface
+        } else {
+            null
+        }
+        val opGen = GStreamerBridge.startPipeline(sessionId, slot, this, pipeline, surfaceOverride = liveSurface) { gen, err ->
             if (err != null) {
                 mainHandler.post {
                     if (slot == activeSlot && gen == activeOpGen) {
@@ -884,6 +873,7 @@ class PlayerActivity : Activity() {
 
     private fun triggerPipelineSwitch() {
         if (isClosing || isFinishing || isDestroyed) return
+        if (handoffPromoting) return
         if (altPipeline.isEmpty() || altPipeline == primaryPipeline) return
 
         val currentTargetAlt = if (pendingHandoffSlot >= 0) pendingHandoffUsingAlt else usingAltPipeline
@@ -894,18 +884,19 @@ class PlayerActivity : Activity() {
 
     private fun switchToPipeline(targetPipeline: String, targetIsAlt: Boolean) {
         if (isClosing || isFinishing || isDestroyed) return
-        if (targetPipeline.isEmpty()) return
+        if (handoffPromoting || targetPipeline.isEmpty()) return
 
         mainHandler.removeCallbacks(handoffTimeoutRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
         reconnectScheduled = false
 
+        cancelPendingHandoff(stopStandby = true)
+
         val seq = ++handoffSeq
         val standbySlot = 1 - activeSlot
 
-        // If no video is currently rendered or standby surface isn't ready, use Break-Before-Make directly
-        if (!hasVideoFrame || !surfaceReady[standbySlot]) {
-            cancelPendingHandoff(stopStandby = true)
+        // If no video is currently rendered or the live surface isn't ready, use Break-Before-Make directly
+        if (!hasVideoFrame || !surfaceReady) {
             usingAltPipeline = targetIsAlt
             pipeline = targetPipeline
             updateSwitchButtonUi()
@@ -914,20 +905,41 @@ class PlayerActivity : Activity() {
             return
         }
 
+        val dummyHolder = createDummyPreRollSurface()
+        if (dummyHolder == null || !dummyHolder.surface.isValid) {
+            dummyHolder?.release()
+            usingAltPipeline = targetIsAlt
+            pipeline = targetPipeline
+            updateSwitchButtonUi()
+            appendLogLine("[SWITCH] Dummy pre-roll surface unavailable -> Break-Before-Make")
+            launchPipeline(isRetry = false)
+            return
+        }
+
+        pendingDummySurface = dummyHolder
         pendingHandoffSlot = standbySlot
         pendingHandoffSeq = seq
         pendingHandoffPipeline = targetPipeline
         pendingHandoffUsingAlt = targetIsAlt
         pendingHandoffStartMs = SystemClock.elapsedRealtime()
         updateSwitchButtonUi()
-        applySurfaceOrdering()
 
-        appendLogLine("[SWITCH] Pre-rolling slot $standbySlot (Make-Before-Break): $targetPipeline")
+        appendLogLine("[SWITCH] Pre-rolling slot $standbySlot off-screen until 1st frame: $targetPipeline")
 
-        val opGen = GStreamerBridge.startPipeline(sessionId, standbySlot, this, targetPipeline) { gen, err ->
+        val opGen = GStreamerBridge.startPipeline(
+            sessionId,
+            standbySlot,
+            this,
+            targetPipeline,
+            surfaceOverride = dummyHolder.surface
+        ) { gen, err ->
             if (err != null) {
                 mainHandler.post {
-                    if (pendingHandoffSlot == standbySlot && pendingHandoffOpGen == gen && pendingHandoffSeq == seq) {
+                    if (!handoffPromoting &&
+                        pendingHandoffSlot == standbySlot &&
+                        pendingHandoffOpGen == gen &&
+                        pendingHandoffSeq == seq
+                    ) {
                         fallbackHandoffToBreakBeforeMake(err)
                     }
                 }
@@ -939,41 +951,62 @@ class PlayerActivity : Activity() {
 
     private fun promotePendingHandoff(newSlot: Int, newOpGen: Long) {
         if (isClosing || isFinishing || isDestroyed) return
-        if (newSlot != pendingHandoffSlot || newOpGen != pendingHandoffOpGen) return
+        if (handoffPromoting || newSlot != pendingHandoffSlot || newOpGen != pendingHandoffOpGen) return
 
         mainHandler.removeCallbacks(handoffTimeoutRunnable)
-        val oldSlot = activeSlot
-        val elapsedMs = (SystemClock.elapsedRealtime() - pendingHandoffStartMs).coerceAtLeast(0L)
-
-        activeSlot = newSlot
-        activeOpGen = newOpGen
-        pipeline = pendingHandoffPipeline
-        usingAltPipeline = pendingHandoffUsingAlt
-        launchStartElapsedMs = pendingHandoffStartMs
-        prevStatsRendered = -1L
-        prevStatsSampleMs = 0L
-
-        pendingHandoffSlot = -1
-        pendingHandoffOpGen = 0L
-        pendingHandoffSeq = 0L
-        pendingHandoffPipeline = ""
-
-        hasVideoFrame = true
-        currentState = "PLAYING"
-        statusTitle = "PLAYING"
-        statusColor = Color.parseColor("#FF69F0AE")
-        lastErrorShort = null
-
-        applySurfaceOrdering()
-
-        try {
-            GStreamerBridge.stopPipeline(sessionId, oldSlot)
-        } catch (_: Throwable) {
+        val realSurface = if (surfaceReady && ::surfaceView.isInitialized) surfaceView.holder.surface else null
+        if (realSurface == null || !realSurface.isValid) {
+            fallbackHandoffToBreakBeforeMake("live SurfaceView not ready")
+            return
         }
 
-        appendLogLine("[SWITCH] Promoted slot $newSlot in ${elapsedMs}ms (stopped slot $oldSlot)")
-        updateSwitchButtonUi()
-        refreshTrayUi(autoHideIfPlaying = true)
+        handoffPromoting = true
+        val oldSlot = activeSlot
+        val seq = pendingHandoffSeq
+        val targetPipeline = pendingHandoffPipeline
+        val targetIsAlt = pendingHandoffUsingAlt
+        val startMs = pendingHandoffStartMs
+        val dummyToRelease = pendingDummySurface
+        pendingDummySurface = null
+
+        GStreamerBridge.completeHandoff(sessionId, oldSlot, newSlot, newOpGen, realSurface) { ok ->
+            mainHandler.post {
+                dummyToRelease?.release()
+                handoffPromoting = false
+                if (isClosing || isFinishing || isDestroyed) return@post
+                if (pendingHandoffSlot != newSlot || pendingHandoffOpGen != newOpGen || pendingHandoffSeq != seq) {
+                    return@post
+                }
+
+                if (ok) {
+                    val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                    activeSlot = newSlot
+                    activeOpGen = newOpGen
+                    pipeline = targetPipeline
+                    usingAltPipeline = targetIsAlt
+                    launchStartElapsedMs = startMs
+                    prevStatsRendered = -1L
+                    prevStatsSampleMs = 0L
+
+                    pendingHandoffSlot = -1
+                    pendingHandoffOpGen = 0L
+                    pendingHandoffSeq = 0L
+                    pendingHandoffPipeline = ""
+
+                    hasVideoFrame = true
+                    currentState = "PLAYING"
+                    statusTitle = "PLAYING"
+                    statusColor = Color.parseColor("#FF69F0AE")
+                    lastErrorShort = null
+
+                    appendLogLine("[SWITCH] Swapped slot $oldSlot -> $newSlot onto SurfaceView in ${elapsedMs}ms")
+                    updateSwitchButtonUi()
+                    refreshTrayUi(autoHideIfPlaying = true)
+                } else {
+                    fallbackHandoffToBreakBeforeMake("surface rebind failed")
+                }
+            }
+        }
     }
 
     private fun fallbackHandoffToBreakBeforeMake(reason: String) {
@@ -984,7 +1017,7 @@ class PlayerActivity : Activity() {
         if (failedSlot < 0 || targetPipeline.isEmpty()) return
 
         cancelPendingHandoff(stopStandby = true)
-        appendLogLine("[SWITCH] Make-Before-Break failed ($reason) -> Break-Before-Make")
+        appendLogLine("[SWITCH] Pre-roll handoff failed ($reason) -> Break-Before-Make")
 
         usingAltPipeline = targetIsAlt
         pipeline = targetPipeline
@@ -998,17 +1031,24 @@ class PlayerActivity : Activity() {
     private fun cancelPendingHandoff(stopStandby: Boolean) {
         mainHandler.removeCallbacks(handoffTimeoutRunnable)
         val slotToStop = pendingHandoffSlot
+        val dummyToRelease = pendingDummySurface
+        pendingDummySurface = null
         pendingHandoffSlot = -1
         pendingHandoffOpGen = 0L
         pendingHandoffSeq = 0L
         pendingHandoffPipeline = ""
+        handoffPromoting = false
         if (stopStandby && slotToStop >= 0) {
             try {
-                GStreamerBridge.stopPipeline(sessionId, slotToStop)
+                GStreamerBridge.stopPipeline(sessionId, slotToStop, clearSurface = true) {
+                    dummyToRelease?.release()
+                }
             } catch (_: Throwable) {
+                dummyToRelease?.release()
             }
+        } else {
+            dummyToRelease?.release()
         }
-        applySurfaceOrdering()
         updateSwitchButtonUi()
     }
 
@@ -1642,9 +1682,30 @@ class PlayerActivity : Activity() {
         releaseWifiLock()
         velocityTracker?.recycle()
         velocityTracker = null
+        val dummyToRelease = pendingDummySurface
+        pendingDummySurface = null
+        val drainThread = dummyDrainThread
+        dummyDrainThread = null
+        dummyDrainHandler = null
+        pendingHandoffSlot = -1
+        pendingHandoffOpGen = 0L
+        pendingHandoffSeq = 0L
+        pendingHandoffPipeline = ""
+        handoffPromoting = false
         try {
-            GStreamerBridge.stopAndDetachSession(sessionId)
+            GStreamerBridge.stopAndDetachSession(sessionId) {
+                dummyToRelease?.release()
+                try {
+                    drainThread?.quitSafely()
+                } catch (_: Throwable) {
+                }
+            }
         } catch (_: Throwable) {
+            dummyToRelease?.release()
+            try {
+                drainThread?.quitSafely()
+            } catch (_: Throwable) {
+            }
         }
     }
 

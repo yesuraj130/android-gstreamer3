@@ -17,6 +17,13 @@ object GStreamerBridge {
     private external fun nativeClearSurfaceForSlot(slot: Int)
     private external fun nativeStartPipelineForSlot(slot: Int, pipelineDesc: String, gen: Long): String?
     private external fun nativeStopPipelineForSlot(slot: Int, gen: Long)
+    private external fun nativeCompleteHandoff(
+        oldSlot: Int,
+        oldStopGen: Long,
+        newSlot: Int,
+        newExpectedGen: Long,
+        realSurface: Surface
+    ): Boolean
     private external fun nativeGetLiveStatsForSlot(slot: Int): String?
 
     // Separate cached pool so a blocked network start (e.g., unreachable tcpclientsrc) never wedges stop/switch
@@ -221,12 +228,18 @@ object GStreamerBridge {
         slot: Int,
         context: Context,
         pipelineDesc: String,
+        surfaceOverride: Surface? = null,
         onResult: (Long, String?) -> Unit
     ): Long {
         if (!isSessionActive(sessionId)) return 0L
         val safeSlot = sanitizeSlot(slot)
         val opGen = nextSlotGen(safeSlot)
         val appCtx = context.applicationContext
+        if (surfaceOverride != null) {
+            synchronized(cachedSurfaces) {
+                cachedSurfaces[safeSlot] = surfaceOverride
+            }
+        }
 
         workerPool.execute {
             if (!isSessionActive(sessionId) || (slotOpGens[safeSlot].get() and GEN_MASK) != opGen) return@execute
@@ -242,7 +255,7 @@ object GStreamerBridge {
             if (!isSessionActive(sessionId) || (slotOpGens[safeSlot].get() and GEN_MASK) != opGen) return@execute
 
             try {
-                val surf = synchronized(cachedSurfaces) { cachedSurfaces[safeSlot] }
+                val surf = surfaceOverride ?: synchronized(cachedSurfaces) { cachedSurfaces[safeSlot] }
                 if (surf != null && surf.isValid) {
                     nativeSetSurfaceForSlot(safeSlot, surf)
                 }
@@ -260,24 +273,85 @@ object GStreamerBridge {
         return opGen
     }
 
-    fun stopPipeline(sessionId: Long, slot: Int): Long {
-        if (!isSessionActive(sessionId)) return 0L
+    fun completeHandoff(
+        sessionId: Long,
+        oldSlot: Int,
+        newSlot: Int,
+        newExpectedGen: Long,
+        realSurface: Surface,
+        onDone: (Boolean) -> Unit
+    ) {
+        if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized || !realSurface.isValid) {
+            onDone(false)
+            return
+        }
+        val safeOld = sanitizeSlot(oldSlot)
+        val safeNew = sanitizeSlot(newSlot)
+        if (safeOld == safeNew) {
+            onDone(false)
+            return
+        }
+        val oldStopGen = nextSlotGen(safeOld)
+        synchronized(cachedSurfaces) {
+            cachedSurfaces[safeOld] = null
+            cachedSurfaces[safeNew] = realSurface
+        }
+        workerPool.execute {
+            var ok = false
+            try {
+                if (isSessionActive(sessionId) &&
+                    (slotOpGens[safeNew].get() and GEN_MASK) == (newExpectedGen and GEN_MASK) &&
+                    realSurface.isValid
+                ) {
+                    ok = nativeCompleteHandoff(safeOld, oldStopGen, safeNew, newExpectedGen, realSurface)
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "nativeCompleteHandoff($safeOld -> $safeNew) failed", t)
+                ok = false
+            }
+            onDone(ok)
+        }
+    }
+
+    fun stopPipeline(
+        sessionId: Long,
+        slot: Int,
+        clearSurface: Boolean = false,
+        onStopped: (() -> Unit)? = null
+    ): Long {
+        if (!isSessionActive(sessionId)) {
+            onStopped?.invoke()
+            return 0L
+        }
         val safeSlot = sanitizeSlot(slot)
         val opGen = nextSlotGen(safeSlot)
+        if (clearSurface) {
+            synchronized(cachedSurfaces) {
+                cachedSurfaces[safeSlot] = null
+            }
+        }
         workerPool.execute {
-            if (nativeLoaded && gstInitialized) {
-                try {
+            try {
+                if (nativeLoaded && gstInitialized) {
+                    if (clearSurface) {
+                        nativeClearSurfaceForSlot(safeSlot)
+                    }
                     nativeStopPipelineForSlot(safeSlot, opGen)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "nativeStopPipelineForSlot($safeSlot) failed", t)
                 }
+            } catch (t: Throwable) {
+                Log.e(TAG, "nativeStopPipelineForSlot($safeSlot) failed", t)
+            } finally {
+                onStopped?.invoke()
             }
         }
         return opGen
     }
 
-    fun stopAndDetachSession(sessionId: Long) {
-        if (!isSessionActive(sessionId)) return
+    fun stopAndDetachSession(sessionId: Long, onStopped: (() -> Unit)? = null) {
+        if (!isSessionActive(sessionId)) {
+            onStopped?.invoke()
+            return
+        }
         val stopGens = LongArray(SLOT_COUNT) { slot -> nextSlotGen(slot) }
         synchronized(cachedSurfaces) {
             for (slot in 0 until SLOT_COUNT) {
@@ -287,17 +361,21 @@ object GStreamerBridge {
         activeListener = null
         activeSessionId.compareAndSet(sessionId, 0L)
         workerPool.execute {
-            if (nativeLoaded && gstInitialized) {
-                for (slot in 0 until SLOT_COUNT) {
-                    try {
-                        if (activeSessionId.get() == 0L && (slotOpGens[slot].get() and GEN_MASK) == stopGens[slot]) {
-                            nativeClearSurfaceForSlot(slot)
+            try {
+                if (nativeLoaded && gstInitialized) {
+                    for (slot in 0 until SLOT_COUNT) {
+                        try {
+                            if (activeSessionId.get() == 0L && (slotOpGens[slot].get() and GEN_MASK) == stopGens[slot]) {
+                                nativeClearSurfaceForSlot(slot)
+                            }
+                            nativeStopPipelineForSlot(slot, stopGens[slot])
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "stopAndDetachSession(slot=$slot) failed", t)
                         }
-                        nativeStopPipelineForSlot(slot, stopGens[slot])
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "stopAndDetachSession(slot=$slot) failed", t)
                     }
                 }
+            } finally {
+                onStopped?.invoke()
             }
         }
     }

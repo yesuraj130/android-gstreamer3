@@ -1302,6 +1302,80 @@ Java_com_example_gstreamer_GStreamerBridge_nativeStartPipelineForSlot(JNIEnv *en
 }
 
 /*
+ * Atomic single-SurfaceView handoff:
+ * 1. Verify pre-rolled new_slot is still active at new_expected_gen.
+ * 2. Synchronously detach & stop old_slot (disconnects its EGL producer from the real SurfaceView).
+ * 3. Immediately swap new_slot's GstVideoOverlay from its dummy pre-roll Surface onto real_surface.
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_example_gstreamer_GStreamerBridge_nativeCompleteHandoff(
+    JNIEnv *env, jobject thiz,
+    jint old_slot_j, jlong old_stop_gen_j,
+    jint new_slot_j, jlong new_expected_gen_j,
+    jobject real_surface) {
+
+    int old_slot = sanitize_slot(old_slot_j);
+    int new_slot = sanitize_slot(new_slot_j);
+    uint32_t old_stop_gen = sanitize_gen((uint32_t)old_stop_gen_j);
+    uint32_t new_expected_gen = sanitize_gen((uint32_t)new_expected_gen_j);
+
+    if (old_slot == new_slot || real_surface == NULL) {
+        return JNI_FALSE;
+    }
+
+    PlayerSlot *ns = &player_slots[new_slot];
+    pthread_mutex_lock(&ns->pipeline_mutex);
+    gboolean new_valid = (ns->current_pipeline != NULL && ns->active_pipeline_gen == new_expected_gen);
+    pthread_mutex_unlock(&ns->pipeline_mutex);
+    if (!new_valid) {
+        return JNI_FALSE;
+    }
+
+    /* Synchronously release real_surface from old_slot before connecting new_slot */
+    clear_surface_for_slot_internal(old_slot);
+    stop_pipeline_internal(old_slot, old_stop_gen, TRUE);
+
+    pthread_mutex_lock(&ns->pipeline_mutex);
+    GstElement *new_pipe = (ns->current_pipeline != NULL && ns->active_pipeline_gen == new_expected_gen)
+        ? GST_ELEMENT(gst_object_ref(ns->current_pipeline))
+        : NULL;
+    pthread_mutex_unlock(&ns->pipeline_mutex);
+    if (new_pipe == NULL) {
+        return JNI_FALSE;
+    }
+
+    ANativeWindow *new_win = ANativeWindow_fromSurface(env, real_surface);
+    if (new_win == NULL) {
+        gst_object_unref(new_pipe);
+        return JNI_FALSE;
+    }
+
+    pthread_mutex_lock(&ns->window_mutex);
+    if (ns->current_native_window != NULL) {
+        ANativeWindow_release(ns->current_native_window);
+    }
+    ns->current_native_window = new_win;
+    ANativeWindow_acquire(new_win);
+    pthread_mutex_unlock(&ns->window_mutex);
+
+    GstElement *overlay = gst_bin_get_by_interface(GST_BIN(new_pipe), GST_TYPE_VIDEO_OVERLAY);
+    gboolean rebound = FALSE;
+    if (overlay != NULL) {
+        LOGI("Handoff: binding real ANativeWindow %p to overlay[slot=%d]", new_win, new_slot);
+        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(overlay), (guintptr)new_win);
+        gst_video_overlay_expose(GST_VIDEO_OVERLAY(overlay));
+        gst_object_unref(overlay);
+        rebound = TRUE;
+    } else {
+        LOGW("Handoff: no GstVideoOverlay found in pipeline[slot=%d]", new_slot);
+    }
+
+    ANativeWindow_release(new_win);
+    gst_object_unref(new_pipe);
+    return rebound ? JNI_TRUE : JNI_FALSE;
+}
+
+/*
  * On-demand 1Hz live stats query (called ONLY while log tray is open -> zero overhead when closed).
  * Returns "hasStats|rendered|dropped|posMs|width|height" or NULL if pipeline is inactive.
  */
