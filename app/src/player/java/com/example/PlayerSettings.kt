@@ -49,7 +49,8 @@ data class SlotSettings(
     val lowerThirdEnabled: Boolean = false,
     val obsPipeline: String = "",
     val obsWsEnabled: Boolean = false,
-    val obsDirectScenes: String = ""
+    val obsMonitorMode: String = MONITOR_MODE_PROGRAM,
+    val obsMonitorScene: String = ""
 ) {
     companion object {
         const val DEFAULT_LOWER_THIRD_URL = "https://verseviewserver.onrender.com/obs/2"
@@ -62,6 +63,9 @@ data class SlotSettings(
         const val MIN_LT_SCALE_PERCENT = 25
         const val MAX_LT_SCALE_PERCENT = 200
         const val LT_SCALE_STEP = 5
+
+        const val MONITOR_MODE_PROGRAM = "program"
+        const val MONITOR_MODE_SCENE = "scene"
     }
 }
 
@@ -117,7 +121,16 @@ object PlayerSettingsStore {
         val ltEnabled = prefs.getBoolean(slotKey(slotIndex, "lt_enabled"), false)
         val obsPipeline = cleanSingleLine(prefs.getString(slotKey(slotIndex, "obs_pipeline"), null).orEmpty())
         val obsWsEnabled = prefs.getBoolean(slotKey(slotIndex, "obs_ws_enabled"), false)
-        val obsDirectScenes = cleanSingleLine(prefs.getString(slotKey(slotIndex, "obs_direct_scenes"), "").orEmpty())
+        val rawMode = prefs.getString(slotKey(slotIndex, "obs_monitor_mode"), null)
+        val obsMonitorMode = if (rawMode == SlotSettings.MONITOR_MODE_SCENE) {
+            SlotSettings.MONITOR_MODE_SCENE
+        } else {
+            SlotSettings.MONITOR_MODE_PROGRAM
+        }
+        val legacyScene = cleanSingleLine(prefs.getString(slotKey(slotIndex, "obs_direct_scenes"), "").orEmpty())
+        val obsMonitorScene = cleanSingleLine(
+            prefs.getString(slotKey(slotIndex, "obs_monitor_scene"), null) ?: legacyScene
+        )
 
         return SlotSettings(
             lowerThirdUrl = url,
@@ -126,11 +139,17 @@ object PlayerSettingsStore {
             lowerThirdEnabled = ltEnabled,
             obsPipeline = obsPipeline,
             obsWsEnabled = obsWsEnabled,
-            obsDirectScenes = obsDirectScenes
+            obsMonitorMode = obsMonitorMode,
+            obsMonitorScene = obsMonitorScene
         )
     }
 
     fun saveSlot(context: Context, slotIndex: Int, settings: SlotSettings): SlotSettings {
+        val sanitizedMode = if (settings.obsMonitorMode == SlotSettings.MONITOR_MODE_SCENE) {
+            SlotSettings.MONITOR_MODE_SCENE
+        } else {
+            SlotSettings.MONITOR_MODE_PROGRAM
+        }
         val sanitized = settings.copy(
             lowerThirdUrl = settings.lowerThirdUrl.trim().ifEmpty { SlotSettings.DEFAULT_LOWER_THIRD_URL },
             lowerThirdHeightPercent = settings.lowerThirdHeightPercent.coerceIn(
@@ -142,7 +161,8 @@ object PlayerSettingsStore {
                 SlotSettings.MAX_LT_SCALE_PERCENT
             ),
             obsPipeline = cleanSingleLine(settings.obsPipeline),
-            obsDirectScenes = cleanSingleLine(settings.obsDirectScenes)
+            obsMonitorMode = sanitizedMode,
+            obsMonitorScene = cleanSingleLine(settings.obsMonitorScene)
         )
         context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -152,7 +172,8 @@ object PlayerSettingsStore {
             .putBoolean(slotKey(slotIndex, "lt_enabled"), sanitized.lowerThirdEnabled)
             .putString(slotKey(slotIndex, "obs_pipeline"), sanitized.obsPipeline)
             .putBoolean(slotKey(slotIndex, "obs_ws_enabled"), sanitized.obsWsEnabled)
-            .putString(slotKey(slotIndex, "obs_direct_scenes"), sanitized.obsDirectScenes)
+            .putString(slotKey(slotIndex, "obs_monitor_mode"), sanitized.obsMonitorMode)
+            .putString(slotKey(slotIndex, "obs_monitor_scene"), sanitized.obsMonitorScene)
             .apply()
         return sanitized
     }
@@ -514,16 +535,74 @@ object PlayerSettingsDialog {
         }
         form.addView(obsWsEnabledCheck)
 
-        form.addView(createFieldLabel(activity, "Direct Camera Scene Name(s) (comma-separated)", density))
-        val obsScenesInput = createEditText(
+        var selectedMonitorMode = initial.obsMonitorMode
+        form.addView(createFieldLabel(activity, "OBS Monitoring Type", density))
+        val modeRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = gap
+            }
+        }
+        val programModeBtn = createActionButton(
+            activity,
+            "Program Output",
+            primary = selectedMonitorMode == SlotSettings.MONITOR_MODE_PROGRAM,
+            density = density
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = gap
+            }
+        }
+        val namedSceneModeBtn = createActionButton(
+            activity,
+            "Named Scene",
+            primary = selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE,
+            density = density
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        modeRow.addView(programModeBtn)
+        modeRow.addView(namedSceneModeBtn)
+        form.addView(modeRow)
+
+        val sceneFieldContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        sceneFieldContainer.addView(createFieldLabel(activity, "Named Scene to Monitor", density))
+        val obsSceneInput = createEditText(
             activity = activity,
-            initialText = initial.obsDirectScenes,
-            hint = "Camera 1, Pulpit",
+            initialText = initial.obsMonitorScene,
+            hint = "e.g. Camera 1",
             inputType = InputType.TYPE_CLASS_TEXT,
             singleLine = true,
             density = density
         )
-        form.addView(obsScenesInput)
+        sceneFieldContainer.addView(obsSceneInput)
+        form.addView(sceneFieldContainer)
+
+        fun updateMonitorModeUi() {
+            val isSceneMode = selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE
+            programModeBtn.background = createButtonBackground(density, primary = !isSceneMode)
+            namedSceneModeBtn.background = createButtonBackground(density, primary = isSceneMode)
+            sceneFieldContainer.visibility = if (isSceneMode) View.VISIBLE else View.GONE
+        }
+
+        programModeBtn.setOnClickListener {
+            selectedMonitorMode = SlotSettings.MONITOR_MODE_PROGRAM
+            updateMonitorModeUi()
+        }
+        namedSceneModeBtn.setOnClickListener {
+            selectedMonitorMode = SlotSettings.MONITOR_MODE_SCENE
+            updateMonitorModeUi()
+        }
 
         form.addView(createFieldLabel(activity, "OBS Fallback Pipeline (leave blank to use paired row)", density))
         val obsPipelineInput = createEditText(
@@ -568,7 +647,8 @@ object PlayerSettingsDialog {
                         lowerThirdEnabled = latestLtEnabled,
                         obsPipeline = obsPipelineInput.text.toString(),
                         obsWsEnabled = obsWsEnabledCheck.isChecked,
-                        obsDirectScenes = obsScenesInput.text.toString()
+                        obsMonitorMode = selectedMonitorMode,
+                        obsMonitorScene = obsSceneInput.text.toString()
                     )
                 )
                 saved = true
