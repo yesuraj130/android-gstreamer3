@@ -56,7 +56,7 @@ data class SlotSettings(
         const val DEFAULT_LT_HEIGHT_PERCENT = 35
         const val MIN_LT_HEIGHT_PERCENT = 15
         const val MAX_LT_HEIGHT_PERCENT = 100
-        const val LT_HEIGHT_STEP = 5
+        const val LT_HEIGHT_STEP = 1
 
         const val DEFAULT_LT_SCALE_PERCENT = 100
         const val MIN_LT_SCALE_PERCENT = 25
