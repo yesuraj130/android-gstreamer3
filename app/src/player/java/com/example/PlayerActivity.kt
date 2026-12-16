@@ -61,6 +61,7 @@ import kotlin.math.roundToInt
 class PlayerActivity : Activity() {
 
     companion object {
+        const val EXTRA_SLOT_INDEX = "extra_slot_index"
         const val EXTRA_PIPELINE = "extra_pipeline"
         const val EXTRA_ALT_PIPELINE = "extra_alt_pipeline"
         private const val INITIAL_RETRY_DELAY_MS = 2_000L
@@ -79,12 +80,13 @@ class PlayerActivity : Activity() {
     private val logLines = ArrayDeque<String>(MAX_LOG_LINES + 1)
 
     private var sessionId: Long = 0L
+    private var launcherSlotIndex: Int = 0
     private var primaryPipeline: String = ""
     private var intentAltPipeline: String = ""
     private var altPipeline: String = ""
     private var usingAltPipeline = false
     private var pipeline: String = ""
-    private var playerSettings: PlayerSettings = PlayerSettings()
+    private var playerSettings: SlotSettings = SlotSettings()
 
     private class DummySurfaceHolder(
         private val reader: ImageReader?,
@@ -168,8 +170,8 @@ class PlayerActivity : Activity() {
     private var lowerThirdEnabled = false
     private var lowerThirdLoaded = false
     private var lowerThirdLoadedUrl: String = ""
-    private var previewLtHeightPercent: Int = PlayerSettings.DEFAULT_LT_HEIGHT_PERCENT
-    private var previewLtScalePercent: Int = PlayerSettings.DEFAULT_LT_SCALE_PERCENT
+    private var previewLtHeightPercent: Int = SlotSettings.DEFAULT_LT_HEIGHT_PERCENT
+    private var previewLtScalePercent: Int = SlotSettings.DEFAULT_LT_SCALE_PERCENT
     private var settingsDialog: Dialog? = null
     private val touchHitLocation = IntArray(2)
 
@@ -259,7 +261,8 @@ class PlayerActivity : Activity() {
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-            playerSettings = PlayerSettingsStore.load(this)
+            launcherSlotIndex = (intent?.getIntExtra(EXTRA_SLOT_INDEX, 0) ?: 0).coerceAtLeast(0)
+            playerSettings = PlayerSettingsStore.loadSlot(this, launcherSlotIndex)
             previewLtHeightPercent = playerSettings.lowerThirdHeightPercent
             previewLtScalePercent = playerSettings.lowerThirdScalePercent
 
@@ -593,6 +596,9 @@ class PlayerActivity : Activity() {
             setContentView(rootLayout)
             enableFullScreenOverNotch()
             refreshTrayUi(autoHideIfPlaying = false)
+            if (PlayerSettingsStore.isLowerThirdEnabled(this, launcherSlotIndex)) {
+                setLowerThirdVisible(visible = true, persist = false)
+            }
         } catch (t: Throwable) {
             CrashGuard.showErrorDialog(this, "Player Startup Error", t) {
                 finish()
@@ -1249,8 +1255,9 @@ class PlayerActivity : Activity() {
         settingsDialog?.dismiss()
         mainHandler.removeCallbacks(hideOverlayRunnable)
 
-        settingsDialog = PlayerSettingsDialog.show(
+        settingsDialog = PlayerSettingsDialog.showSlotDialog(
             activity = this,
+            slotIndex = launcherSlotIndex,
             isLivePlayerOverlay = true,
             onLiveLowerThirdPreview = { heightPct, scalePct ->
                 previewLtHeightPercent = heightPct
@@ -1274,7 +1281,7 @@ class PlayerActivity : Activity() {
                     wv.loadUrl(updated.lowerThirdUrl)
                 }
                 appendLogLine(
-                    "[SETTINGS] LT height=${updated.lowerThirdHeightPercent}% scale=${updated.lowerThirdScalePercent}%"
+                    "[SETTINGS] Slot ${launcherSlotIndex + 1}: LT height=${updated.lowerThirdHeightPercent}% scale=${updated.lowerThirdScalePercent}%"
                 )
             },
             onDismissed = {
@@ -1292,7 +1299,7 @@ class PlayerActivity : Activity() {
         setLowerThirdVisible(!lowerThirdEnabled)
     }
 
-    private fun setLowerThirdVisible(visible: Boolean) {
+    private fun setLowerThirdVisible(visible: Boolean, persist: Boolean = true) {
         if (isClosing || isFinishing || isDestroyed) return
         if (visible) {
             val webView = ensureLowerThirdWebView() ?: return
@@ -1314,6 +1321,10 @@ class PlayerActivity : Activity() {
             lowerThirdWebView?.visibility = View.GONE
             appendLogLine("[LT] Hidden")
         }
+        if (persist) {
+            playerSettings = playerSettings.copy(lowerThirdEnabled = lowerThirdEnabled)
+            PlayerSettingsStore.setLowerThirdEnabled(this, launcherSlotIndex, lowerThirdEnabled)
+        }
         updateLowerThirdButtonUi()
     }
 
@@ -1325,14 +1336,14 @@ class PlayerActivity : Activity() {
         val rootH = rootLayout.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
 
         val clampedHeight = heightPercent.coerceIn(
-            PlayerSettings.MIN_LT_HEIGHT_PERCENT,
-            PlayerSettings.MAX_LT_HEIGHT_PERCENT
+            SlotSettings.MIN_LT_HEIGHT_PERCENT,
+            SlotSettings.MAX_LT_HEIGHT_PERCENT
         )
         val targetVisualH = (rootH * clampedHeight / 100f).roundToInt().coerceIn(1, rootH)
 
         val requestedScale = (scalePercent.coerceIn(
-            PlayerSettings.MIN_LT_SCALE_PERCENT,
-            PlayerSettings.MAX_LT_SCALE_PERCENT
+            SlotSettings.MIN_LT_SCALE_PERCENT,
+            SlotSettings.MAX_LT_SCALE_PERCENT
         ) / 100f)
 
         // Cap virtual backing size to 4096px for older 32-bit Android 6 GPUs while keeping full visual width

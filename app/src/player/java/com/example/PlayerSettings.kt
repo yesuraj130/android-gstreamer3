@@ -4,9 +4,14 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.text.InputType
@@ -18,19 +23,32 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import kotlin.math.cos
+import kotlin.math.sin
 
-data class PlayerSettings(
+data class CommonObsSettings(
+    val obsWsHost: String = DEFAULT_OBS_WS_HOST,
+    val obsWsPort: Int = DEFAULT_OBS_WS_PORT,
+    val obsWsPassword: String = ""
+) {
+    companion object {
+        const val DEFAULT_OBS_WS_HOST = "192.168.0.107"
+        const val DEFAULT_OBS_WS_PORT = 4455
+    }
+}
+
+data class SlotSettings(
     val lowerThirdUrl: String = DEFAULT_LOWER_THIRD_URL,
     val lowerThirdHeightPercent: Int = DEFAULT_LT_HEIGHT_PERCENT,
     val lowerThirdScalePercent: Int = DEFAULT_LT_SCALE_PERCENT,
+    val lowerThirdEnabled: Boolean = false,
     val obsPipeline: String = "",
     val obsWsEnabled: Boolean = false,
-    val obsWsHost: String = DEFAULT_OBS_WS_HOST,
-    val obsWsPort: Int = DEFAULT_OBS_WS_PORT,
-    val obsWsPassword: String = "",
     val obsDirectScenes: String = ""
 ) {
     companion object {
@@ -44,85 +62,111 @@ data class PlayerSettings(
         const val MIN_LT_SCALE_PERCENT = 25
         const val MAX_LT_SCALE_PERCENT = 200
         const val LT_SCALE_STEP = 5
-
-        const val DEFAULT_OBS_WS_HOST = "192.168.0.107"
-        const val DEFAULT_OBS_WS_PORT = 4455
     }
 }
 
 object PlayerSettingsStore {
-    private const val KEY_LT_URL = "settings_lt_url"
-    private const val KEY_LT_HEIGHT_PCT = "settings_lt_height_pct"
-    private const val KEY_LT_SCALE_PCT = "settings_lt_scale_pct"
-    private const val KEY_OBS_PIPELINE = "settings_obs_pipeline"
-    private const val KEY_OBS_WS_ENABLED = "settings_obs_ws_enabled"
     private const val KEY_OBS_WS_HOST = "settings_obs_ws_host"
     private const val KEY_OBS_WS_PORT = "settings_obs_ws_port"
     private const val KEY_OBS_WS_PASSWORD = "settings_obs_ws_password"
-    private const val KEY_OBS_DIRECT_SCENES = "settings_obs_direct_scenes"
 
-    fun load(context: Context): PlayerSettings {
+    private fun slotKey(slotIndex: Int, suffix: String): String {
+        val safeSlot = slotIndex.coerceAtLeast(0)
+        return "settings_slot_${safeSlot}_$suffix"
+    }
+
+    fun loadCommonObs(context: Context): CommonObsSettings {
         val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        val url = prefs.getString(KEY_LT_URL, null)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: PlayerSettings.DEFAULT_LOWER_THIRD_URL
-        val heightPct = prefs.getInt(KEY_LT_HEIGHT_PCT, PlayerSettings.DEFAULT_LT_HEIGHT_PERCENT)
-            .coerceIn(PlayerSettings.MIN_LT_HEIGHT_PERCENT, PlayerSettings.MAX_LT_HEIGHT_PERCENT)
-        val scalePct = prefs.getInt(KEY_LT_SCALE_PCT, PlayerSettings.DEFAULT_LT_SCALE_PERCENT)
-            .coerceIn(PlayerSettings.MIN_LT_SCALE_PERCENT, PlayerSettings.MAX_LT_SCALE_PERCENT)
-        val obsPipeline = cleanSingleLine(prefs.getString(KEY_OBS_PIPELINE, null).orEmpty())
-        val obsWsEnabled = prefs.getBoolean(KEY_OBS_WS_ENABLED, false)
-        val obsWsHost = prefs.getString(KEY_OBS_WS_HOST, PlayerSettings.DEFAULT_OBS_WS_HOST)
+        val obsWsHost = prefs.getString(KEY_OBS_WS_HOST, CommonObsSettings.DEFAULT_OBS_WS_HOST)
             ?.trim()
             .orEmpty()
-        val obsWsPort = prefs.getInt(KEY_OBS_WS_PORT, PlayerSettings.DEFAULT_OBS_WS_PORT)
+        val obsWsPort = prefs.getInt(KEY_OBS_WS_PORT, CommonObsSettings.DEFAULT_OBS_WS_PORT)
             .coerceIn(1, 65535)
         val obsWsPassword = prefs.getString(KEY_OBS_WS_PASSWORD, "").orEmpty()
-        val obsDirectScenes = cleanSingleLine(prefs.getString(KEY_OBS_DIRECT_SCENES, "").orEmpty())
+        return CommonObsSettings(
+            obsWsHost = obsWsHost,
+            obsWsPort = obsWsPort,
+            obsWsPassword = obsWsPassword
+        )
+    }
 
-        return PlayerSettings(
+    fun saveCommonObs(context: Context, settings: CommonObsSettings): CommonObsSettings {
+        val sanitized = settings.copy(
+            obsWsHost = settings.obsWsHost.trim(),
+            obsWsPort = settings.obsWsPort.coerceIn(1, 65535)
+        )
+        context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_OBS_WS_HOST, sanitized.obsWsHost)
+            .putInt(KEY_OBS_WS_PORT, sanitized.obsWsPort)
+            .putString(KEY_OBS_WS_PASSWORD, sanitized.obsWsPassword)
+            .apply()
+        return sanitized
+    }
+
+    fun loadSlot(context: Context, slotIndex: Int): SlotSettings {
+        val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        val url = prefs.getString(slotKey(slotIndex, "lt_url"), null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: SlotSettings.DEFAULT_LOWER_THIRD_URL
+        val heightPct = prefs.getInt(slotKey(slotIndex, "lt_height_pct"), SlotSettings.DEFAULT_LT_HEIGHT_PERCENT)
+            .coerceIn(SlotSettings.MIN_LT_HEIGHT_PERCENT, SlotSettings.MAX_LT_HEIGHT_PERCENT)
+        val scalePct = prefs.getInt(slotKey(slotIndex, "lt_scale_pct"), SlotSettings.DEFAULT_LT_SCALE_PERCENT)
+            .coerceIn(SlotSettings.MIN_LT_SCALE_PERCENT, SlotSettings.MAX_LT_SCALE_PERCENT)
+        val ltEnabled = prefs.getBoolean(slotKey(slotIndex, "lt_enabled"), false)
+        val obsPipeline = cleanSingleLine(prefs.getString(slotKey(slotIndex, "obs_pipeline"), null).orEmpty())
+        val obsWsEnabled = prefs.getBoolean(slotKey(slotIndex, "obs_ws_enabled"), false)
+        val obsDirectScenes = cleanSingleLine(prefs.getString(slotKey(slotIndex, "obs_direct_scenes"), "").orEmpty())
+
+        return SlotSettings(
             lowerThirdUrl = url,
             lowerThirdHeightPercent = heightPct,
             lowerThirdScalePercent = scalePct,
+            lowerThirdEnabled = ltEnabled,
             obsPipeline = obsPipeline,
             obsWsEnabled = obsWsEnabled,
-            obsWsHost = obsWsHost,
-            obsWsPort = obsWsPort,
-            obsWsPassword = obsWsPassword,
             obsDirectScenes = obsDirectScenes
         )
     }
 
-    fun save(context: Context, settings: PlayerSettings): PlayerSettings {
+    fun saveSlot(context: Context, slotIndex: Int, settings: SlotSettings): SlotSettings {
         val sanitized = settings.copy(
-            lowerThirdUrl = settings.lowerThirdUrl.trim().ifEmpty { PlayerSettings.DEFAULT_LOWER_THIRD_URL },
+            lowerThirdUrl = settings.lowerThirdUrl.trim().ifEmpty { SlotSettings.DEFAULT_LOWER_THIRD_URL },
             lowerThirdHeightPercent = settings.lowerThirdHeightPercent.coerceIn(
-                PlayerSettings.MIN_LT_HEIGHT_PERCENT,
-                PlayerSettings.MAX_LT_HEIGHT_PERCENT
+                SlotSettings.MIN_LT_HEIGHT_PERCENT,
+                SlotSettings.MAX_LT_HEIGHT_PERCENT
             ),
             lowerThirdScalePercent = settings.lowerThirdScalePercent.coerceIn(
-                PlayerSettings.MIN_LT_SCALE_PERCENT,
-                PlayerSettings.MAX_LT_SCALE_PERCENT
+                SlotSettings.MIN_LT_SCALE_PERCENT,
+                SlotSettings.MAX_LT_SCALE_PERCENT
             ),
             obsPipeline = cleanSingleLine(settings.obsPipeline),
-            obsWsHost = settings.obsWsHost.trim(),
-            obsWsPort = settings.obsWsPort.coerceIn(1, 65535),
             obsDirectScenes = cleanSingleLine(settings.obsDirectScenes)
         )
-        val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(KEY_LT_URL, sanitized.lowerThirdUrl)
-            .putInt(KEY_LT_HEIGHT_PCT, sanitized.lowerThirdHeightPercent)
-            .putInt(KEY_LT_SCALE_PCT, sanitized.lowerThirdScalePercent)
-            .putString(KEY_OBS_PIPELINE, sanitized.obsPipeline)
-            .putBoolean(KEY_OBS_WS_ENABLED, sanitized.obsWsEnabled)
-            .putString(KEY_OBS_WS_HOST, sanitized.obsWsHost)
-            .putInt(KEY_OBS_WS_PORT, sanitized.obsWsPort)
-            .putString(KEY_OBS_WS_PASSWORD, sanitized.obsWsPassword)
-            .putString(KEY_OBS_DIRECT_SCENES, sanitized.obsDirectScenes)
+        context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(slotKey(slotIndex, "lt_url"), sanitized.lowerThirdUrl)
+            .putInt(slotKey(slotIndex, "lt_height_pct"), sanitized.lowerThirdHeightPercent)
+            .putInt(slotKey(slotIndex, "lt_scale_pct"), sanitized.lowerThirdScalePercent)
+            .putBoolean(slotKey(slotIndex, "lt_enabled"), sanitized.lowerThirdEnabled)
+            .putString(slotKey(slotIndex, "obs_pipeline"), sanitized.obsPipeline)
+            .putBoolean(slotKey(slotIndex, "obs_ws_enabled"), sanitized.obsWsEnabled)
+            .putString(slotKey(slotIndex, "obs_direct_scenes"), sanitized.obsDirectScenes)
             .apply()
         return sanitized
+    }
+
+    fun isLowerThirdEnabled(context: Context, slotIndex: Int): Boolean {
+        return context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(slotKey(slotIndex, "lt_enabled"), false)
+    }
+
+    fun setLowerThirdEnabled(context: Context, slotIndex: Int, enabled: Boolean) {
+        context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(slotKey(slotIndex, "lt_enabled"), enabled)
+            .apply()
     }
 
     private fun cleanSingleLine(value: String): String {
@@ -132,18 +176,103 @@ object PlayerSettingsStore {
 
 object PlayerSettingsDialog {
 
-    fun show(
+    private class SettingsWheelDrawable(
+        private val color: Int,
+        private val sizePx: Int
+    ) : Drawable() {
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@SettingsWheelDrawable.color
+            style = Paint.Style.STROKE
+            strokeWidth = sizePx * 0.16f
+        }
+        private val toothPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@SettingsWheelDrawable.color
+            style = Paint.Style.STROKE
+            strokeWidth = sizePx * 0.14f
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        override fun getIntrinsicWidth(): Int = sizePx
+        override fun getIntrinsicHeight(): Int = sizePx
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val radius = (minOf(b.width(), b.height()) * 0.5f).coerceAtLeast(4f)
+            val ringR = radius * 0.50f
+            val innerTooth = radius * 0.62f
+            val outerTooth = radius * 0.86f
+
+            canvas.drawCircle(cx, cy, ringR, ringPaint)
+            for (i in 0 until 8) {
+                val angle = (i * Math.PI / 4.0)
+                val cosA = cos(angle).toFloat()
+                val sinA = sin(angle).toFloat()
+                canvas.drawLine(
+                    cx + innerTooth * cosA,
+                    cy + innerTooth * sinA,
+                    cx + outerTooth * cosA,
+                    cy + outerTooth * sinA,
+                    toothPaint
+                )
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            ringPaint.alpha = alpha
+            toothPaint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            ringPaint.colorFilter = colorFilter
+            toothPaint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    fun createSettingsWheelIconStateList(sizePx: Int): StateListDrawable {
+        val blackWheel = SettingsWheelDrawable(Color.BLACK, sizePx)
+        val whiteWheel = SettingsWheelDrawable(Color.WHITE, sizePx)
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), blackWheel)
+            addState(intArrayOf(android.R.attr.state_focused), blackWheel)
+            addState(intArrayOf(), whiteWheel)
+        }
+    }
+
+    fun createRowSettingsWheelButton(
+        context: Context,
+        density: Float,
+        backgroundDrawable: Drawable,
+        contentDesc: String,
+        onClick: () -> Unit
+    ): ImageButton {
+        val iconSizePx = (22 * density).toInt().coerceAtLeast(18)
+        return ImageButton(context).apply {
+            id = View.generateViewId()
+            contentDescription = contentDesc
+            scaleType = ImageView.ScaleType.CENTER
+            background = backgroundDrawable
+            setImageDrawable(createSettingsWheelIconStateList(iconSizePx))
+            val hPad = (12 * density).toInt()
+            val vPad = (6 * density).toInt()
+            setPadding(hPad, vPad, hPad, vPad)
+            minimumWidth = (48 * density).toInt()
+            minimumHeight = (48 * density).toInt()
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+    }
+
+    fun showCommonObsDialog(
         activity: Activity,
-        isLivePlayerOverlay: Boolean = false,
-        onLiveLowerThirdPreview: ((heightPercent: Int, scalePercent: Int) -> Unit)? = null,
-        onSaved: (PlayerSettings) -> Unit,
+        onSaved: (CommonObsSettings) -> Unit = {},
         onDismissed: (() -> Unit)? = null
     ): Dialog {
-        val initial = PlayerSettingsStore.load(activity)
-        var heightPct = initial.lowerThirdHeightPercent
-        var scalePct = initial.lowerThirdScalePercent
-        var saved = false
-
+        val initial = PlayerSettingsStore.loadCommonObs(activity)
         val density = activity.resources.displayMetrics.density
         val pad = (12 * density).toInt()
         val gap = (8 * density).toInt()
@@ -152,28 +281,15 @@ object PlayerSettingsDialog {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setCanceledOnTouchOutside(true)
 
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (isLivePlayerOverlay) "#E010141A" else "#F210141A"))
-                setStroke((1 * density).toInt(), Color.parseColor("#FF455A64"))
-                cornerRadius = 10 * density
-            }
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
+        val card = createDialogCard(activity, isLivePlayerOverlay = false, density = density, pad = pad)
 
-        val titleView = TextView(activity).apply {
-            text = "Player Settings"
+        card.addView(TextView(activity).apply {
+            text = "OBS Settings (Common)"
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, gap)
-        }
-        card.addView(titleView)
+        })
 
         val form = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -183,97 +299,7 @@ object PlayerSettingsDialog {
             )
         }
 
-        // Section 1: Lower Third (VerseView)
-        form.addView(createSectionHeader(activity, "LOWER THIRD (VERSEVIEW)", density, topPad = 0))
-
-        val heightValueView = createStepperValueText(activity, "$heightPct%", density)
-        val scaleValueView = createStepperValueText(activity, "$scalePct%", density)
-
-        val heightRow = createStepperRow(
-            activity = activity,
-            label = "Bottom Height",
-            valueView = heightValueView,
-            density = density,
-            onMinus = {
-                heightPct = (heightPct - PlayerSettings.LT_HEIGHT_STEP)
-                    .coerceAtLeast(PlayerSettings.MIN_LT_HEIGHT_PERCENT)
-                heightValueView.text = "$heightPct%"
-                onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
-            },
-            onPlus = {
-                heightPct = (heightPct + PlayerSettings.LT_HEIGHT_STEP)
-                    .coerceAtMost(PlayerSettings.MAX_LT_HEIGHT_PERCENT)
-                heightValueView.text = "$heightPct%"
-                onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
-            }
-        )
-        form.addView(heightRow)
-
-        val scaleRow = createStepperRow(
-            activity = activity,
-            label = "View Scale",
-            valueView = scaleValueView,
-            density = density,
-            onMinus = {
-                scalePct = (scalePct - PlayerSettings.LT_SCALE_STEP)
-                    .coerceAtLeast(PlayerSettings.MIN_LT_SCALE_PERCENT)
-                scaleValueView.text = "$scalePct%"
-                onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
-            },
-            onPlus = {
-                scalePct = (scalePct + PlayerSettings.LT_SCALE_STEP)
-                    .coerceAtMost(PlayerSettings.MAX_LT_SCALE_PERCENT)
-                scaleValueView.text = "$scalePct%"
-                onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
-            }
-        )
-        form.addView(scaleRow)
-
-        form.addView(createFieldLabel(activity, "Lower Third URL", density))
-        val ltUrlInput = createEditText(
-            activity = activity,
-            initialText = initial.lowerThirdUrl,
-            hint = PlayerSettings.DEFAULT_LOWER_THIRD_URL,
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-            singleLine = true,
-            density = density
-        )
-        form.addView(ltUrlInput)
-
-        // Section 2: OBS Fallback Pipeline
-        form.addView(createSectionHeader(activity, "OBS FALLBACK PIPELINE", density, topPad = pad))
-        form.addView(createFieldLabel(activity, "OBS Pipeline (main pipeline is Direct Camera; leave blank to use paired row)", density))
-        val obsPipelineInput = createEditText(
-            activity = activity,
-            initialText = initial.obsPipeline,
-            hint = "rtspsrc location=\"rtsp://192.168.0.107:8552/live\" latency=0 ...",
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
-            singleLine = false,
-            density = density
-        ).apply {
-            minLines = 2
-            maxLines = 4
-        }
-        form.addView(obsPipelineInput)
-
-        // Section 3: OBS WebSocket
-        form.addView(createSectionHeader(activity, "OBS WEBSOCKET (AUTO-SWITCH)", density, topPad = pad))
-        val obsWsEnabledCheck = CheckBox(activity).apply {
-            text = "Enable OBS WebSocket auto-switch"
-            isChecked = initial.obsWsEnabled
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            isFocusable = true
-            background = createInputBackground(density)
-            setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = gap
-            }
-        }
-        form.addView(obsWsEnabledCheck)
+        form.addView(createSectionHeader(activity, "OBS WEBSOCKET SERVER", density, topPad = 0))
 
         val hostPortRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -293,7 +319,7 @@ object PlayerSettingsDialog {
         val obsHostInput = createEditText(
             activity = activity,
             initialText = initial.obsWsHost,
-            hint = PlayerSettings.DEFAULT_OBS_WS_HOST,
+            hint = CommonObsSettings.DEFAULT_OBS_WS_HOST,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
             singleLine = true,
             density = density
@@ -308,7 +334,7 @@ object PlayerSettingsDialog {
         val obsPortInput = createEditText(
             activity = activity,
             initialText = initial.obsWsPort.toString(),
-            hint = PlayerSettings.DEFAULT_OBS_WS_PORT.toString(),
+            hint = CommonObsSettings.DEFAULT_OBS_WS_PORT.toString(),
             inputType = InputType.TYPE_CLASS_NUMBER,
             singleLine = true,
             density = density
@@ -330,6 +356,164 @@ object PlayerSettingsDialog {
         )
         form.addView(obsPasswordInput)
 
+        val scrollView = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            addView(form)
+        }
+        card.addView(scrollView)
+
+        val actionsRow = createActionsRow(
+            activity = activity,
+            density = density,
+            pad = pad,
+            gap = gap,
+            onCancel = { dialog.dismiss() },
+            onSave = {
+                val parsedPort = obsPortInput.text.toString().trim().toIntOrNull()
+                    ?: CommonObsSettings.DEFAULT_OBS_WS_PORT
+                val updated = PlayerSettingsStore.saveCommonObs(
+                    activity,
+                    CommonObsSettings(
+                        obsWsHost = obsHostInput.text.toString(),
+                        obsWsPort = parsedPort,
+                        obsWsPassword = obsPasswordInput.text.toString()
+                    )
+                )
+                onSaved(updated)
+                dialog.dismiss()
+            }
+        )
+        card.addView(actionsRow)
+
+        dialog.setContentView(card)
+        dialog.setOnDismissListener { onDismissed?.invoke() }
+        configureDialogWindow(activity, dialog, density, isLivePlayerOverlay = false, heightFraction = 0.72f)
+        dialog.show()
+        return dialog
+    }
+
+    fun showSlotDialog(
+        activity: Activity,
+        slotIndex: Int,
+        isLivePlayerOverlay: Boolean = false,
+        onLiveLowerThirdPreview: ((heightPercent: Int, scalePercent: Int) -> Unit)? = null,
+        onSaved: (SlotSettings) -> Unit,
+        onDismissed: (() -> Unit)? = null
+    ): Dialog {
+        val initial = PlayerSettingsStore.loadSlot(activity, slotIndex)
+        var heightPct = initial.lowerThirdHeightPercent
+        var scalePct = initial.lowerThirdScalePercent
+        var saved = false
+
+        val density = activity.resources.displayMetrics.density
+        val pad = (12 * density).toInt()
+        val gap = (8 * density).toInt()
+
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setCanceledOnTouchOutside(true)
+
+        val card = createDialogCard(activity, isLivePlayerOverlay, density, pad)
+
+        card.addView(TextView(activity).apply {
+            text = "Slot ${slotIndex + 1} Settings"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, gap)
+        })
+
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Section 1: Lower Third (VerseView)
+        form.addView(createSectionHeader(activity, "LOWER THIRD (VERSEVIEW)", density, topPad = 0))
+
+        val heightValueView = createStepperValueText(activity, "$heightPct%", density)
+        val scaleValueView = createStepperValueText(activity, "$scalePct%", density)
+
+        form.addView(
+            createStepperRow(
+                activity = activity,
+                label = "Bottom Height",
+                valueView = heightValueView,
+                density = density,
+                onMinus = {
+                    heightPct = (heightPct - SlotSettings.LT_HEIGHT_STEP)
+                        .coerceAtLeast(SlotSettings.MIN_LT_HEIGHT_PERCENT)
+                    heightValueView.text = "$heightPct%"
+                    onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
+                },
+                onPlus = {
+                    heightPct = (heightPct + SlotSettings.LT_HEIGHT_STEP)
+                        .coerceAtMost(SlotSettings.MAX_LT_HEIGHT_PERCENT)
+                    heightValueView.text = "$heightPct%"
+                    onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
+                }
+            )
+        )
+
+        form.addView(
+            createStepperRow(
+                activity = activity,
+                label = "View Scale",
+                valueView = scaleValueView,
+                density = density,
+                onMinus = {
+                    scalePct = (scalePct - SlotSettings.LT_SCALE_STEP)
+                        .coerceAtLeast(SlotSettings.MIN_LT_SCALE_PERCENT)
+                    scaleValueView.text = "$scalePct%"
+                    onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
+                },
+                onPlus = {
+                    scalePct = (scalePct + SlotSettings.LT_SCALE_STEP)
+                        .coerceAtMost(SlotSettings.MAX_LT_SCALE_PERCENT)
+                    scaleValueView.text = "$scalePct%"
+                    onLiveLowerThirdPreview?.invoke(heightPct, scalePct)
+                }
+            )
+        )
+
+        form.addView(createFieldLabel(activity, "Lower Third URL", density))
+        val ltUrlInput = createEditText(
+            activity = activity,
+            initialText = initial.lowerThirdUrl,
+            hint = SlotSettings.DEFAULT_LOWER_THIRD_URL,
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            singleLine = true,
+            density = density
+        )
+        form.addView(ltUrlInput)
+
+        // Section 2: Per-Slot OBS Auto-Switch & Fallback Pipeline
+        form.addView(createSectionHeader(activity, "OBS SWITCHING (SLOT ${slotIndex + 1})", density, topPad = pad))
+        val obsWsEnabledCheck = CheckBox(activity).apply {
+            text = "Enable OBS WebSocket auto-switch"
+            isChecked = initial.obsWsEnabled
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            isFocusable = true
+            background = createInputBackground(density)
+            setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = gap
+            }
+        }
+        form.addView(obsWsEnabledCheck)
+
         form.addView(createFieldLabel(activity, "Direct Camera Scene Name(s) (comma-separated)", density))
         val obsScenesInput = createEditText(
             activity = activity,
@@ -340,6 +524,20 @@ object PlayerSettingsDialog {
             density = density
         )
         form.addView(obsScenesInput)
+
+        form.addView(createFieldLabel(activity, "OBS Fallback Pipeline (leave blank to use paired row)", density))
+        val obsPipelineInput = createEditText(
+            activity = activity,
+            initialText = initial.obsPipeline,
+            hint = "rtspsrc location=\"rtsp://192.168.0.107:8552/live\" latency=0 ...",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+            singleLine = false,
+            density = density
+        ).apply {
+            minLines = 2
+            maxLines = 4
+        }
+        form.addView(obsPipelineInput)
 
         val scrollView = ScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
@@ -352,48 +550,24 @@ object PlayerSettingsDialog {
         }
         card.addView(scrollView)
 
-        val actionsRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = pad
-            }
-        }
-
-        val cancelBtn = createActionButton(activity, "Cancel", primary = false, density = density).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = gap
-            }
-            setOnClickListener {
-                dialog.dismiss()
-            }
-        }
-
-        val saveBtn = createActionButton(activity, "Save", primary = true, density = density).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener {
-                val parsedPort = obsPortInput.text.toString().trim().toIntOrNull()
-                    ?: PlayerSettings.DEFAULT_OBS_WS_PORT
-                val updated = PlayerSettingsStore.save(
+        val actionsRow = createActionsRow(
+            activity = activity,
+            density = density,
+            pad = pad,
+            gap = gap,
+            onCancel = { dialog.dismiss() },
+            onSave = {
+                val latestLtEnabled = PlayerSettingsStore.isLowerThirdEnabled(activity, slotIndex)
+                val updated = PlayerSettingsStore.saveSlot(
                     activity,
-                    PlayerSettings(
+                    slotIndex,
+                    SlotSettings(
                         lowerThirdUrl = ltUrlInput.text.toString(),
                         lowerThirdHeightPercent = heightPct,
                         lowerThirdScalePercent = scalePct,
+                        lowerThirdEnabled = latestLtEnabled,
                         obsPipeline = obsPipelineInput.text.toString(),
                         obsWsEnabled = obsWsEnabledCheck.isChecked,
-                        obsWsHost = obsHostInput.text.toString(),
-                        obsWsPort = parsedPort,
-                        obsWsPassword = obsPasswordInput.text.toString(),
                         obsDirectScenes = obsScenesInput.text.toString()
                     )
                 )
@@ -401,10 +575,7 @@ object PlayerSettingsDialog {
                 onSaved(updated)
                 dialog.dismiss()
             }
-        }
-
-        actionsRow.addView(cancelBtn)
-        actionsRow.addView(saveBtn)
+        )
         card.addView(actionsRow)
 
         dialog.setContentView(card)
@@ -414,15 +585,92 @@ object PlayerSettingsDialog {
             }
             onDismissed?.invoke()
         }
+        configureDialogWindow(
+            activity = activity,
+            dialog = dialog,
+            density = density,
+            isLivePlayerOverlay = isLivePlayerOverlay,
+            heightFraction = if (isLivePlayerOverlay) 0.58f else 0.88f
+        )
+        dialog.show()
+        return dialog
+    }
 
+    private fun createDialogCard(
+        activity: Activity,
+        isLivePlayerOverlay: Boolean,
+        density: Float,
+        pad: Int
+    ): LinearLayout {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isLivePlayerOverlay) "#E010141A" else "#F210141A"))
+                setStroke((1 * density).toInt(), Color.parseColor("#FF455A64"))
+                cornerRadius = 10 * density
+            }
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+    }
+
+    private fun createActionsRow(
+        activity: Activity,
+        density: Float,
+        pad: Int,
+        gap: Int,
+        onCancel: () -> Unit,
+        onSave: () -> Unit
+    ): LinearLayout {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = pad
+            }
+
+            addView(createActionButton(activity, "Cancel", primary = false, density = density).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = gap
+                }
+                setOnClickListener { onCancel() }
+            })
+
+            addView(createActionButton(activity, "Save", primary = true, density = density).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                setOnClickListener { onSave() }
+            })
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureDialogWindow(
+        activity: Activity,
+        dialog: Dialog,
+        density: Float,
+        isLivePlayerOverlay: Boolean,
+        heightFraction: Float
+    ) {
         dialog.window?.let { win ->
             win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             val dm = activity.resources.displayMetrics
             val maxW = (dm.widthPixels * 0.92f).toInt().coerceAtMost((620 * density).toInt())
             val maxH = if (isLivePlayerOverlay) {
-                (dm.heightPixels * 0.58f).toInt().coerceAtLeast((240 * density).toInt())
+                (dm.heightPixels * heightFraction).toInt().coerceAtLeast((240 * density).toInt())
             } else {
-                (dm.heightPixels * 0.88f).toInt()
+                (dm.heightPixels * heightFraction).toInt()
             }
             win.setLayout(maxW, maxH)
             if (isLivePlayerOverlay) {
@@ -436,9 +684,6 @@ object PlayerSettingsDialog {
             }
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
-
-        dialog.show()
-        return dialog
     }
 
     private fun createSectionHeader(context: Context, title: String, density: Float, topPad: Int): TextView {

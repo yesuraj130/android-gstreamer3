@@ -20,6 +20,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import com.example.gstreamer.GStreamerBridge
 
@@ -30,6 +31,7 @@ class MainActivity : Activity() {
         private const val KEY_PREFIX = "pipeline_"
         private const val KEY_LAST_PLAYED = "last_played_pipeline"
         private const val KEY_LAST_PLAYED_ALT = "last_played_alt_pipeline"
+        private const val KEY_LAST_PLAYED_SLOT = "last_played_slot"
         internal const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         internal const val KEY_LAST_BOOT_STATUS = "last_boot_status"
         private const val ROW_COUNT = 5
@@ -66,6 +68,7 @@ class MainActivity : Activity() {
 
         val startButtons = arrayOfNulls<Button>(ROW_COUNT)
         val editTexts = arrayOfNulls<EditText>(ROW_COUNT)
+        val slotSettingsButtons = arrayOfNulls<ImageButton>(ROW_COUNT)
 
         for (index in 0 until ROW_COUNT) {
             val row = LinearLayout(this).apply {
@@ -134,7 +137,7 @@ class MainActivity : Activity() {
                                 "Please enter a GStreamer pipeline before pressing Start."
                             )
                         } else {
-                            val configuredObs = PlayerSettingsStore.load(this@MainActivity).obsPipeline
+                            val configuredObs = PlayerSettingsStore.loadSlot(this@MainActivity, index).obsPipeline
                             val altPipeline = if (configuredObs.isNotEmpty() && configuredObs != pipeline) {
                                 configuredObs
                             } else {
@@ -155,8 +158,9 @@ class MainActivity : Activity() {
                             prefs.edit()
                                 .putString(KEY_LAST_PLAYED, pipeline)
                                 .putString(KEY_LAST_PLAYED_ALT, altPipeline)
+                                .putInt(KEY_LAST_PLAYED_SLOT, index)
                                 .apply()
-                            launchPlayer(pipeline, altPipeline)
+                            launchPlayer(index, pipeline, altPipeline)
                         }
                     } catch (t: Throwable) {
                         CrashGuard.showErrorDialog(this@MainActivity, "Start Error", t)
@@ -164,11 +168,34 @@ class MainActivity : Activity() {
                 }
             }
 
+            val rowSettingsBtn = PlayerSettingsDialog.createRowSettingsWheelButton(
+                context = this,
+                density = density,
+                backgroundDrawable = createStartButtonBackground(density),
+                contentDesc = "Slot ${index + 1} Settings"
+            ) {
+                PlayerSettingsDialog.showSlotDialog(
+                    activity = this@MainActivity,
+                    slotIndex = index,
+                    isLivePlayerOverlay = false,
+                    onSaved = { }
+                )
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                ).apply {
+                    marginStart = pad
+                }
+            }
+
             startButtons[index] = startButton
             editTexts[index] = editText
+            slotSettingsButtons[index] = rowSettingsBtn
 
             row.addView(startButton)
             row.addView(editText)
+            row.addView(rowSettingsBtn)
             root.addView(row)
         }
 
@@ -221,10 +248,8 @@ class MainActivity : Activity() {
                 marginStart = pad
             }
             setOnClickListener {
-                PlayerSettingsDialog.show(
-                    activity = this@MainActivity,
-                    isLivePlayerOverlay = false,
-                    onSaved = { }
+                PlayerSettingsDialog.showCommonObsDialog(
+                    activity = this@MainActivity
                 )
             }
         }
@@ -233,30 +258,36 @@ class MainActivity : Activity() {
         bottomRow.addView(settingsButton)
         root.addView(bottomRow)
 
-        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows, boot toggle, and settings
+        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows, slot settings, boot toggle, and OBS settings
         for (i in 0 until ROW_COUNT) {
             val btn = startButtons[i] ?: continue
             val edt = editTexts[i] ?: continue
+            val gear = slotSettingsButtons[i] ?: continue
 
             btn.nextFocusRightId = edt.id
             edt.nextFocusLeftId = btn.id
+            edt.nextFocusRightId = gear.id
+            gear.nextFocusLeftId = edt.id
 
             if (i > 0) {
                 btn.nextFocusUpId = startButtons[i - 1]!!.id
                 edt.nextFocusUpId = editTexts[i - 1]!!.id
+                gear.nextFocusUpId = slotSettingsButtons[i - 1]!!.id
             }
             if (i < ROW_COUNT - 1) {
                 btn.nextFocusDownId = startButtons[i + 1]!!.id
                 edt.nextFocusDownId = editTexts[i + 1]!!.id
+                gear.nextFocusDownId = slotSettingsButtons[i + 1]!!.id
             } else {
                 btn.nextFocusDownId = bootCheckBox.id
-                edt.nextFocusDownId = settingsButton.id
+                edt.nextFocusDownId = bootCheckBox.id
+                gear.nextFocusDownId = settingsButton.id
             }
         }
         bootCheckBox.nextFocusUpId = startButtons[ROW_COUNT - 1]!!.id
         bootCheckBox.nextFocusRightId = settingsButton.id
         settingsButton.nextFocusLeftId = bootCheckBox.id
-        settingsButton.nextFocusUpId = editTexts[ROW_COUNT - 1]!!.id
+        settingsButton.nextFocusUpId = slotSettingsButtons[ROW_COUNT - 1]!!.id
 
         setContentView(root)
         enableExtendOverNotch()
@@ -265,7 +296,8 @@ class MainActivity : Activity() {
 
         if (!hasPendingCrash && savedInstanceState == null) {
             val lastPlayed = prefs.getString(KEY_LAST_PLAYED, null)?.trim()
-            val configuredObs = PlayerSettingsStore.load(this).obsPipeline
+            val lastSlot = prefs.getInt(KEY_LAST_PLAYED_SLOT, 0).coerceIn(0, ROW_COUNT - 1)
+            val configuredObs = PlayerSettingsStore.loadSlot(this, lastSlot).obsPipeline
             val lastPlayedAlt = if (configuredObs.isNotEmpty() && configuredObs != lastPlayed) {
                 configuredObs
             } else {
@@ -273,7 +305,7 @@ class MainActivity : Activity() {
             }
             if (!lastPlayed.isNullOrEmpty()) {
                 try {
-                    launchPlayer(lastPlayed, lastPlayedAlt)
+                    launchPlayer(lastSlot, lastPlayed, lastPlayedAlt)
                 } catch (t: Throwable) {
                     CrashGuard.showErrorDialog(this, "Auto-Start Error", t)
                 }
@@ -281,8 +313,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun launchPlayer(pipeline: String, altPipeline: String = "") {
+    private fun launchPlayer(slotIndex: Int, pipeline: String, altPipeline: String = "") {
         val intent = Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_SLOT_INDEX, slotIndex)
             putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
             if (altPipeline.isNotEmpty() && altPipeline != pipeline) {
                 putExtra(PlayerActivity.EXTRA_ALT_PIPELINE, altPipeline)
