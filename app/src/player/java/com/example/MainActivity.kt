@@ -22,6 +22,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import com.example.gstreamer.GStreamerBridge
 
 class MainActivity : Activity() {
@@ -30,13 +31,12 @@ class MainActivity : Activity() {
         internal const val PREFS_NAME = "gst_player_pipelines"
         private const val KEY_PREFIX = "pipeline_"
         private const val KEY_LAST_PLAYED = "last_played_pipeline"
-        private const val KEY_LAST_PLAYED_ALT = "last_played_alt_pipeline"
         private const val KEY_LAST_PLAYED_SLOT = "last_played_slot"
         internal const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         internal const val KEY_LAST_BOOT_STATUS = "last_boot_status"
         private const val ROW_COUNT = 5
 
-        private val DEFAULT_PIPELINES = arrayOf(
+        internal val DEFAULT_PIPELINES = arrayOf(
             "rtspsrc location=rtsp://admin:cctv1234@192.168.0.104:554/1 latency=0 buffer-mode=none drop-on-latency=true do-retransmission=false ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false qos=false force-aspect-ratio=false",
             "rtspsrc location=\"rtsp://192.168.0.107:8552/live\" latency=0 buffer-mode=none drop-on-latency=true do-retransmission=false ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false qos=false force-aspect-ratio=false",
             "tcpclientsrc host=192.168.0.107 port=5002 ! gdpdepay ! rtph265depay ! h265parse ! decodebin3 ! glimagesink sync=false qos=false force-aspect-ratio=false",
@@ -66,6 +66,24 @@ class MainActivity : Activity() {
             setPadding(pad, pad, pad, pad)
         }
 
+        val slotsScrollView = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val slotsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        slotsScrollView.addView(slotsContainer)
+
         val startButtons = arrayOfNulls<Button>(ROW_COUNT)
         val editTexts = arrayOfNulls<EditText>(ROW_COUNT)
         val slotSettingsButtons = arrayOfNulls<ImageButton>(ROW_COUNT)
@@ -74,9 +92,10 @@ class MainActivity : Activity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = (68 * density).toInt()
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1f
                 ).apply {
                     topMargin = pad / 2
@@ -91,6 +110,7 @@ class MainActivity : Activity() {
                 id = editTextId
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 isSingleLine = false
+                minLines = 2
                 setHorizontallyScrolling(false)
                 gravity = Gravity.TOP or Gravity.START
                 hint = "Pipeline ${index + 1}"
@@ -137,27 +157,11 @@ class MainActivity : Activity() {
                                 "Please enter a GStreamer pipeline before pressing Start."
                             )
                         } else {
-                            val configuredObs = PlayerSettingsStore.loadSlot(this@MainActivity, index).obsPipeline
-                            val altPipeline = if (configuredObs.isNotEmpty() && configuredObs != pipeline) {
-                                configuredObs
-                            } else {
-                                val altIndex = when (index) {
-                                    0 -> 1
-                                    1 -> 0
-                                    2 -> 0
-                                    3 -> 4
-                                    else -> 3
-                                }
-                                editTexts[altIndex]?.text?.toString()
-                                    ?.replace("\r", " ")
-                                    ?.replace("\n", " ")
-                                    ?.trim()
-                                    ?.takeIf { it.isNotEmpty() }
-                                    ?: DEFAULT_PIPELINES[altIndex]
-                            }
+                            val altPipeline = PlayerSettingsStore.loadSlot(this@MainActivity, index).obsPipeline
+                                .takeIf { it.isNotEmpty() && it != pipeline }
+                                .orEmpty()
                             prefs.edit()
                                 .putString(KEY_LAST_PLAYED, pipeline)
-                                .putString(KEY_LAST_PLAYED_ALT, altPipeline)
                                 .putInt(KEY_LAST_PLAYED_SLOT, index)
                                 .apply()
                             launchPlayer(index, pipeline, altPipeline)
@@ -196,8 +200,9 @@ class MainActivity : Activity() {
             row.addView(startButton)
             row.addView(editText)
             row.addView(rowSettingsBtn)
-            root.addView(row)
+            slotsContainer.addView(row)
         }
+        root.addView(slotsScrollView)
 
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -297,12 +302,9 @@ class MainActivity : Activity() {
         if (!hasPendingCrash && savedInstanceState == null) {
             val lastPlayed = prefs.getString(KEY_LAST_PLAYED, null)?.trim()
             val lastSlot = prefs.getInt(KEY_LAST_PLAYED_SLOT, 0).coerceIn(0, ROW_COUNT - 1)
-            val configuredObs = PlayerSettingsStore.loadSlot(this, lastSlot).obsPipeline
-            val lastPlayedAlt = if (configuredObs.isNotEmpty() && configuredObs != lastPlayed) {
-                configuredObs
-            } else {
-                prefs.getString(KEY_LAST_PLAYED_ALT, null)?.trim().orEmpty()
-            }
+            val lastPlayedAlt = PlayerSettingsStore.loadSlot(this, lastSlot).obsPipeline
+                .takeIf { it.isNotEmpty() && it != lastPlayed }
+                .orEmpty()
             if (!lastPlayed.isNullOrEmpty()) {
                 try {
                     launchPlayer(lastSlot, lastPlayed, lastPlayedAlt)

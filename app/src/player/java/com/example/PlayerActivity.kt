@@ -86,7 +86,6 @@ class PlayerActivity : Activity() {
     private var sessionId: Long = 0L
     private var launcherSlotIndex: Int = 0
     private var primaryPipeline: String = ""
-    private var intentAltPipeline: String = ""
     private var altPipeline: String = ""
     private var usingAltPipeline = false
     private var pipeline: String = ""
@@ -213,6 +212,7 @@ class PlayerActivity : Activity() {
 
     private var consumedWakeKeyCode = -1
     private var consumedWakeTouch = false
+    private var pendingTouchToggleClose = false
 
     // Notification-tray layout-height slide gesture state (never uses translationY over SurfaceView)
     private enum class DragMode { NONE, PULL_DOWN, PULL_UP }
@@ -334,12 +334,6 @@ class PlayerActivity : Activity() {
             previewLtScalePercent = playerSettings.lowerThirdScalePercent
 
             primaryPipeline = intent?.getStringExtra(EXTRA_PIPELINE)
-                ?.replace("\r", " ")
-                ?.replace("\n", " ")
-                ?.trim()
-                .orEmpty()
-
-            intentAltPipeline = intent?.getStringExtra(EXTRA_ALT_PIPELINE)
                 ?.replace("\r", " ")
                 ?.replace("\n", " ")
                 ?.trim()
@@ -1977,7 +1971,7 @@ class PlayerActivity : Activity() {
         return if (configuredObs.isNotEmpty() && configuredObs != primaryPipeline) {
             configuredObs
         } else {
-            intentAltPipeline
+            ""
         }
     }
 
@@ -2005,7 +1999,14 @@ class PlayerActivity : Activity() {
                 failedAltDuringOutage = false
                 if (::switchButton.isInitialized) {
                     switchButton.visibility =
-                        if (altPipeline.isNotEmpty() && altPipeline != primaryPipeline) View.VISIBLE else View.GONE
+                        if (hasDualPipelines()) View.VISIBLE else View.GONE
+                }
+                if (!hasDualPipelines()) {
+                    cancelStandbyProbe(stopSlot = true)
+                    cancelDualReconnect(stopSlots = true)
+                    if (usingAltPipeline || (pendingHandoffSlot >= 0 && pendingHandoffUsingAlt)) {
+                        switchToPipeline(primaryPipeline, false)
+                    }
                 }
                 applyLowerThirdLayout(updated.lowerThirdHeightPercent, updated.lowerThirdScalePercent)
                 val wv = lowerThirdWebView
@@ -2319,8 +2320,21 @@ class PlayerActivity : Activity() {
         refreshTrayUi(autoHideIfPlaying = true)
     }
 
+    private fun hideOverlayImmediately() {
+        if (!::trayContainer.isInitialized) return
+        if (!hasVideoFrame || currentState != "PLAYING" || reconnectScheduled || dualReconnectActive || userTrayExpanded) {
+            return
+        }
+        mainHandler.removeCallbacks(hideOverlayRunnable)
+        overlayVisible = false
+        trayContainer.visibility = View.GONE
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                return super.dispatchKeyEvent(event)
+            }
             if (!isOverlayVisible()) {
                 consumedWakeKeyCode = event.keyCode
                 showOverlayOnUserInput()
@@ -2348,6 +2362,9 @@ class PlayerActivity : Activity() {
                             logScrollView.smoothScrollBy(0, -dpadScrollStepPx)
                         }
                         return true
+                    } else if (hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled && !dualReconnectActive) {
+                        hideOverlayImmediately()
+                        return true
                     }
                 }
             }
@@ -2371,6 +2388,7 @@ class PlayerActivity : Activity() {
                 dragStartY = ev.rawY
                 dragActive = false
                 dragMode = DragMode.NONE
+                pendingTouchToggleClose = false
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
 
@@ -2389,6 +2407,7 @@ class PlayerActivity : Activity() {
                     if (ev.rawY <= pullLimit) {
                         dragMode = DragMode.PULL_DOWN
                         dragStartHeight = if (isOverlayVisible()) trayContainer.height else measureCollapsedHeaderHeight()
+                        pendingTouchToggleClose = isOverlayVisible()
                         return true
                     }
                     if (!isOverlayVisible()) {
@@ -2396,8 +2415,9 @@ class PlayerActivity : Activity() {
                         showOverlayOnUserInput()
                         return true
                     }
-                    if (hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled) {
-                        showOverlayOnUserInput()
+                    if (hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled && !dualReconnectActive) {
+                        pendingTouchToggleClose = true
+                        return true
                     }
                 } else if (userTrayExpanded && hasVideoFrame) {
                     val inHeader = ev.rawY <= statusHeader.bottom
@@ -2414,6 +2434,10 @@ class PlayerActivity : Activity() {
                 velocityTracker?.addMovement(ev)
                 val dy = ev.rawY - dragStartY
                 val dx = ev.rawX - dragStartX
+
+                if (pendingTouchToggleClose && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                    pendingTouchToggleClose = false
+                }
 
                 if (dragMode == DragMode.PULL_DOWN) {
                     if (!dragActive && dy > touchSlop && dy > abs(dx)) {
@@ -2457,12 +2481,16 @@ class PlayerActivity : Activity() {
 
                 if (dragMode == DragMode.PULL_DOWN) {
                     val wasDragging = dragActive
+                    val shouldToggleClose = pendingTouchToggleClose && ev.actionMasked == MotionEvent.ACTION_UP
                     dragMode = DragMode.NONE
                     dragActive = false
+                    pendingTouchToggleClose = false
 
                     if (!wasDragging) {
                         if (!isOverlayVisible()) {
                             showOverlayOnUserInput()
+                        } else if (shouldToggleClose) {
+                            hideOverlayImmediately()
                         } else if (hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled) {
                             showOverlayOnUserInput()
                         }
@@ -2493,6 +2521,7 @@ class PlayerActivity : Activity() {
                     val wasDragging = dragActive
                     dragMode = DragMode.NONE
                     dragActive = false
+                    pendingTouchToggleClose = false
 
                     if (wasDragging) {
                         val currentH = trayContainer.height.coerceAtLeast(measureCollapsedHeaderHeight())
@@ -2508,6 +2537,14 @@ class PlayerActivity : Activity() {
                     }
                 }
 
+                if (pendingTouchToggleClose) {
+                    pendingTouchToggleClose = false
+                    if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                        hideOverlayImmediately()
+                    }
+                    return true
+                }
+
                 if (consumedWakeTouch) {
                     consumedWakeTouch = false
                     return true
@@ -2515,7 +2552,7 @@ class PlayerActivity : Activity() {
             }
 
             else -> {
-                if (consumedWakeTouch || dragActive) {
+                if (consumedWakeTouch || dragActive || pendingTouchToggleClose) {
                     return true
                 }
             }
@@ -2528,10 +2565,6 @@ class PlayerActivity : Activity() {
     override fun onBackPressed() {
         if (userTrayExpanded && hasVideoFrame) {
             collapseTrayAnimated()
-            return
-        }
-        if (!isOverlayVisible()) {
-            showOverlayOnUserInput()
             return
         }
         super.onBackPressed()

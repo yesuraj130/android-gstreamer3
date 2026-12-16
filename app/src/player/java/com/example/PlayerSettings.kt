@@ -20,6 +20,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -27,6 +29,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import kotlin.math.cos
 import kotlin.math.sin
@@ -119,7 +122,16 @@ object PlayerSettingsStore {
         val scalePct = prefs.getInt(slotKey(slotIndex, "lt_scale_pct"), SlotSettings.DEFAULT_LT_SCALE_PERCENT)
             .coerceIn(SlotSettings.MIN_LT_SCALE_PERCENT, SlotSettings.MAX_LT_SCALE_PERCENT)
         val ltEnabled = prefs.getBoolean(slotKey(slotIndex, "lt_enabled"), false)
-        val obsPipeline = cleanSingleLine(prefs.getString(slotKey(slotIndex, "obs_pipeline"), null).orEmpty())
+        val obsPipelineKey = slotKey(slotIndex, "obs_pipeline")
+        val obsPipeline = cleanSingleLine(
+            if (prefs.contains(obsPipelineKey)) {
+                prefs.getString(obsPipelineKey, "").orEmpty()
+            } else if (slotIndex == 3) {
+                MainActivity.DEFAULT_PIPELINES[4]
+            } else {
+                ""
+            }
+        )
         val obsWsEnabled = prefs.getBoolean(slotKey(slotIndex, "obs_ws_enabled"), false)
         val rawMode = prefs.getString(slotKey(slotIndex, "obs_monitor_mode"), null)
         val obsMonitorMode = if (rawMode == SlotSettings.MONITOR_MODE_SCENE) {
@@ -306,7 +318,7 @@ object PlayerSettingsDialog {
 
         card.addView(TextView(activity).apply {
             text = "OBS Settings (Common)"
-            textSize = 18f
+            textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, gap)
@@ -443,7 +455,7 @@ object PlayerSettingsDialog {
 
         card.addView(TextView(activity).apply {
             text = "Slot ${slotIndex + 1} Settings"
-            textSize = 18f
+            textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, gap)
@@ -522,10 +534,10 @@ object PlayerSettingsDialog {
             text = "Enable OBS WebSocket auto-switch"
             isChecked = initial.obsWsEnabled
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 16f
             isFocusable = true
-            background = createInputBackground(density)
-            setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
+            background = createMainInputBackground(density)
+            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -537,36 +549,6 @@ object PlayerSettingsDialog {
 
         var selectedMonitorMode = initial.obsMonitorMode
         form.addView(createFieldLabel(activity, "OBS Monitoring Type", density))
-        val modeRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = gap
-            }
-        }
-        val programModeBtn = createActionButton(
-            activity,
-            "Program Output",
-            primary = selectedMonitorMode == SlotSettings.MONITOR_MODE_PROGRAM,
-            density = density
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = gap
-            }
-        }
-        val namedSceneModeBtn = createActionButton(
-            activity,
-            "Named Scene",
-            primary = selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE,
-            density = density
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        modeRow.addView(programModeBtn)
-        modeRow.addView(namedSceneModeBtn)
-        form.addView(modeRow)
 
         val sceneFieldContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -586,25 +568,59 @@ object PlayerSettingsDialog {
             density = density
         )
         sceneFieldContainer.addView(obsSceneInput)
+
+        val modeLabels = arrayOf("Program Output", "Named Scene")
+        val modeAdapter = object : ArrayAdapter<String>(activity, android.R.layout.simple_spinner_item, modeLabels) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (convertView as? TextView) ?: TextView(activity)
+                tv.text = getItem(position)
+                tv.textSize = 16f
+                tv.setTextColor(Color.WHITE)
+                tv.setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (convertView as? TextView) ?: TextView(activity)
+                tv.text = getItem(position)
+                tv.textSize = 16f
+                tv.setTextColor(Color.WHITE)
+                tv.setBackgroundColor(Color.parseColor("#FF242424"))
+                tv.setPadding((14 * density).toInt(), (12 * density).toInt(), (14 * density).toInt(), (12 * density).toInt())
+                return tv
+            }
+        }
+        val monitorModeSpinner = Spinner(activity, Spinner.MODE_DROPDOWN).apply {
+            adapter = modeAdapter
+            setSelection(if (selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE) 1 else 0, false)
+            background = createMainInputBackground(density)
+            setPopupBackgroundDrawable(ColorDrawable(Color.parseColor("#FF242424")))
+            isFocusable = true
+            minimumHeight = (44 * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = gap
+            }
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    selectedMonitorMode = if (position == 1) {
+                        SlotSettings.MONITOR_MODE_SCENE
+                    } else {
+                        SlotSettings.MONITOR_MODE_PROGRAM
+                    }
+                    sceneFieldContainer.visibility =
+                        if (selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE) View.VISIBLE else View.GONE
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+        form.addView(monitorModeSpinner)
         form.addView(sceneFieldContainer)
 
-        fun updateMonitorModeUi() {
-            val isSceneMode = selectedMonitorMode == SlotSettings.MONITOR_MODE_SCENE
-            programModeBtn.background = createButtonBackground(density, primary = !isSceneMode)
-            namedSceneModeBtn.background = createButtonBackground(density, primary = isSceneMode)
-            sceneFieldContainer.visibility = if (isSceneMode) View.VISIBLE else View.GONE
-        }
-
-        programModeBtn.setOnClickListener {
-            selectedMonitorMode = SlotSettings.MONITOR_MODE_PROGRAM
-            updateMonitorModeUi()
-        }
-        namedSceneModeBtn.setOnClickListener {
-            selectedMonitorMode = SlotSettings.MONITOR_MODE_SCENE
-            updateMonitorModeUi()
-        }
-
-        form.addView(createFieldLabel(activity, "OBS Fallback Pipeline (leave blank to use paired row)", density))
+        form.addView(createFieldLabel(activity, "OBS Fallback Pipeline (leave blank to disable switching)", density))
         val obsPipelineInput = createEditText(
             activity = activity,
             initialText = initial.obsPipeline,
@@ -686,9 +702,9 @@ object PlayerSettingsDialog {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (isLivePlayerOverlay) "#E010141A" else "#F210141A"))
-                setStroke((1 * density).toInt(), Color.parseColor("#FF455A64"))
-                cornerRadius = 10 * density
+                setColor(Color.parseColor(if (isLivePlayerOverlay) "#E6121212" else "#F2121212"))
+                setStroke((1 * density).toInt(), Color.parseColor("#FF666666"))
+                cornerRadius = 8 * density
             }
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -715,7 +731,7 @@ object PlayerSettingsDialog {
                 topMargin = pad
             }
 
-            addView(createActionButton(activity, "Cancel", primary = false, density = density).apply {
+            addView(createActionButton(activity, "Cancel", density).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -725,7 +741,7 @@ object PlayerSettingsDialog {
                 setOnClickListener { onCancel() }
             })
 
-            addView(createActionButton(activity, "Save", primary = true, density = density).apply {
+            addView(createActionButton(activity, "Save", density).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -769,7 +785,7 @@ object PlayerSettingsDialog {
     private fun createSectionHeader(context: Context, title: String, density: Float, topPad: Int): TextView {
         return TextView(context).apply {
             text = title
-            textSize = 12f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FF80CBC4"))
             setPadding(0, topPad, 0, (6 * density).toInt())
@@ -779,20 +795,20 @@ object PlayerSettingsDialog {
     private fun createFieldLabel(context: Context, label: String, density: Float): TextView {
         return TextView(context).apply {
             text = label
-            textSize = 12f
-            setTextColor(Color.parseColor("#FFB0BEC5"))
-            setPadding(0, (2 * density).toInt(), 0, (4 * density).toInt())
+            textSize = 14f
+            setTextColor(Color.parseColor("#FFD0D8DC"))
+            setPadding(0, (4 * density).toInt(), 0, (4 * density).toInt())
         }
     }
 
     private fun createStepperValueText(context: Context, text: String, density: Float): TextView {
         return TextView(context).apply {
             this.text = text
-            textSize = 14f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            minWidth = (64 * density).toInt()
+            minWidth = (56 * density).toInt()
         }
     }
 
@@ -805,6 +821,10 @@ object PlayerSettingsDialog {
         onPlus: () -> Unit
     ): LinearLayout {
         val gap = (6 * density).toInt()
+        val btnW = (44 * density).toInt()
+        val btnH = (38 * density).toInt()
+        val btnPadH = (6 * density).toInt()
+        val btnPadV = (2 * density).toInt()
         return LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -817,24 +837,32 @@ object PlayerSettingsDialog {
 
             val labelView = TextView(activity).apply {
                 text = label
-                textSize = 14f
+                textSize = 16f
                 setTextColor(Color.WHITE)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
-            val minusBtn = createActionButton(activity, "-", primary = false, density = density).apply {
-                minWidth = (48 * density).toInt()
-                minHeight = (40 * density).toInt()
+            val minusBtn = createActionButton(activity, "-", density).apply {
+                textSize = 18f
+                gravity = Gravity.CENTER
+                minimumWidth = 0
+                minimumHeight = 0
+                minWidth = btnW
+                minHeight = btnH
+                setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
+                layoutParams = LinearLayout.LayoutParams(btnW, btnH)
                 setOnClickListener { onMinus() }
             }
 
-            val plusBtn = createActionButton(activity, "+", primary = false, density = density).apply {
-                minWidth = (48 * density).toInt()
-                minHeight = (40 * density).toInt()
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
+            val plusBtn = createActionButton(activity, "+", density).apply {
+                textSize = 18f
+                gravity = Gravity.CENTER
+                minimumWidth = 0
+                minimumHeight = 0
+                minWidth = btnW
+                minHeight = btnH
+                setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
+                layoutParams = LinearLayout.LayoutParams(btnW, btnH).apply {
                     marginStart = gap
                 }
                 setOnClickListener { onPlus() }
@@ -862,21 +890,21 @@ object PlayerSettingsDialog {
         singleLine: Boolean,
         density: Float
     ): EditText {
-        val padH = (10 * density).toInt()
+        val padH = (12 * density).toInt()
         val padV = (8 * density).toInt()
         return EditText(activity).apply {
             setText(initialText)
             this.hint = hint
             setHintTextColor(Color.parseColor("#FF78909C"))
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 16f
             this.inputType = inputType
             isSingleLine = singleLine
             if (!singleLine) {
                 setHorizontallyScrolling(false)
                 gravity = Gravity.TOP or Gravity.START
             }
-            background = createInputBackground(density)
+            background = createMainInputBackground(density)
             setPadding(padH, padV, padH, padV)
             isFocusable = true
             isFocusableInTouchMode = true
@@ -892,26 +920,25 @@ object PlayerSettingsDialog {
     private fun createActionButton(
         context: Context,
         label: String,
-        primary: Boolean,
         density: Float
     ): Button {
         return Button(context).apply {
             text = label
             isAllCaps = false
-            textSize = 13f
+            textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             isFocusable = true
-            minHeight = (40 * density).toInt()
-            minWidth = (76 * density).toInt()
-            setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
-            setTextColor(createButtonTextColors())
-            background = createButtonBackground(density, primary)
+            minimumHeight = (44 * density).toInt()
+            minimumWidth = (80 * density).toInt()
+            setPadding((16 * density).toInt(), (8 * density).toInt(), (16 * density).toInt(), (8 * density).toInt())
+            setTextColor(createMainButtonTextColors())
+            background = createMainButtonBackground(density)
         }
     }
 
-    private fun createButtonBackground(density: Float, primary: Boolean): StateListDrawable {
+    fun createMainButtonBackground(density: Float): StateListDrawable {
         val radius = 6 * density
-        val strokeFocused = (2 * density).toInt()
+        val strokeFocused = (3 * density).toInt()
         val strokeNormal = (1 * density).toInt()
 
         val pressed = GradientDrawable().apply {
@@ -920,13 +947,13 @@ object PlayerSettingsDialog {
             cornerRadius = radius
         }
         val focused = GradientDrawable().apply {
-            setColor(if (primary) Color.parseColor("#FF00E676") else Color.parseColor("#FFFFD600"))
+            setColor(Color.parseColor("#FFFFD600"))
             setStroke(strokeFocused, Color.WHITE)
             cornerRadius = radius
         }
         val normal = GradientDrawable().apply {
-            setColor(if (primary) Color.parseColor("#FF00A152") else Color.parseColor("#FF3A3A3A"))
-            setStroke(strokeNormal, Color.parseColor(if (primary) "#FF69F0AE" else "#FF777777"))
+            setColor(Color.parseColor("#FF3A3A3A"))
+            setStroke(strokeNormal, Color.parseColor("#FF777777"))
             cornerRadius = radius
         }
 
@@ -937,7 +964,7 @@ object PlayerSettingsDialog {
         }
     }
 
-    private fun createButtonTextColors(): ColorStateList {
+    fun createMainButtonTextColors(): ColorStateList {
         return ColorStateList(
             arrayOf(
                 intArrayOf(android.R.attr.state_pressed),
@@ -948,19 +975,19 @@ object PlayerSettingsDialog {
         )
     }
 
-    private fun createInputBackground(density: Float): StateListDrawable {
+    fun createMainInputBackground(density: Float): StateListDrawable {
         val radius = 4 * density
         val strokeFocused = (2 * density).toInt()
         val strokeNormal = (1 * density).toInt()
 
         val focused = GradientDrawable().apply {
-            setColor(Color.parseColor("#3300E5FF"))
+            setColor(Color.TRANSPARENT)
             setStroke(strokeFocused, Color.parseColor("#FF00E5FF"))
             cornerRadius = radius
         }
         val normal = GradientDrawable().apply {
-            setColor(Color.parseColor("#44000000"))
-            setStroke(strokeNormal, Color.parseColor("#FF607D8B"))
+            setColor(Color.TRANSPARENT)
+            setStroke(strokeNormal, Color.parseColor("#FF666666"))
             cornerRadius = radius
         }
 
