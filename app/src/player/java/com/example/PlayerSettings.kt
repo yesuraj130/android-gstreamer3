@@ -46,7 +46,7 @@ data class CommonObsSettings(
 }
 
 data class SlotSettings(
-    val lowerThirdUrl: String = DEFAULT_LOWER_THIRD_URL,
+    val lowerThirdUrl: String = "",
     val lowerThirdHeightPercent: Int = DEFAULT_LT_HEIGHT_PERCENT,
     val lowerThirdScalePercent: Int = DEFAULT_LT_SCALE_PERCENT,
     val lowerThirdEnabled: Boolean = false,
@@ -76,10 +76,25 @@ object PlayerSettingsStore {
     private const val KEY_OBS_WS_HOST = "settings_obs_ws_host"
     private const val KEY_OBS_WS_PORT = "settings_obs_ws_port"
     private const val KEY_OBS_WS_PASSWORD = "settings_obs_ws_password"
+    private const val KEY_MIGRATED_LT_SLOT4_ONLY = "settings_migrated_lt_slot4_only_v1"
 
     private fun slotKey(slotIndex: Int, suffix: String): String {
         val safeSlot = slotIndex.coerceAtLeast(0)
         return "settings_slot_${safeSlot}_$suffix"
+    }
+
+    private fun ensureLtMigrated(prefs: android.content.SharedPreferences) {
+        if (prefs.getBoolean(KEY_MIGRATED_LT_SLOT4_ONLY, false)) return
+        val editor = prefs.edit().putBoolean(KEY_MIGRATED_LT_SLOT4_ONLY, true)
+        for (i in 0 until 5) {
+            if (i == 3) continue
+            val key = slotKey(i, "lt_url")
+            val existing = prefs.getString(key, null)?.trim()
+            if (existing == SlotSettings.DEFAULT_LOWER_THIRD_URL) {
+                editor.putString(key, "")
+            }
+        }
+        editor.apply()
     }
 
     fun loadCommonObs(context: Context): CommonObsSettings {
@@ -113,10 +128,17 @@ object PlayerSettingsStore {
 
     fun loadSlot(context: Context, slotIndex: Int): SlotSettings {
         val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        val url = prefs.getString(slotKey(slotIndex, "lt_url"), null)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: SlotSettings.DEFAULT_LOWER_THIRD_URL
+        ensureLtMigrated(prefs)
+        val ltUrlKey = slotKey(slotIndex, "lt_url")
+        val url = cleanSingleLine(
+            if (prefs.contains(ltUrlKey)) {
+                prefs.getString(ltUrlKey, "").orEmpty()
+            } else if (slotIndex == 3) {
+                SlotSettings.DEFAULT_LOWER_THIRD_URL
+            } else {
+                ""
+            }
+        )
         val heightPct = prefs.getInt(slotKey(slotIndex, "lt_height_pct"), SlotSettings.DEFAULT_LT_HEIGHT_PERCENT)
             .coerceIn(SlotSettings.MIN_LT_HEIGHT_PERCENT, SlotSettings.MAX_LT_HEIGHT_PERCENT)
         val scalePct = prefs.getInt(slotKey(slotIndex, "lt_scale_pct"), SlotSettings.DEFAULT_LT_SCALE_PERCENT)
@@ -163,7 +185,7 @@ object PlayerSettingsStore {
             SlotSettings.MONITOR_MODE_PROGRAM
         }
         val sanitized = settings.copy(
-            lowerThirdUrl = settings.lowerThirdUrl.trim().ifEmpty { SlotSettings.DEFAULT_LOWER_THIRD_URL },
+            lowerThirdUrl = cleanSingleLine(settings.lowerThirdUrl),
             lowerThirdHeightPercent = settings.lowerThirdHeightPercent.coerceIn(
                 SlotSettings.MIN_LT_HEIGHT_PERCENT,
                 SlotSettings.MAX_LT_HEIGHT_PERCENT
@@ -176,8 +198,9 @@ object PlayerSettingsStore {
             obsMonitorMode = sanitizedMode,
             obsMonitorScene = cleanSingleLine(settings.obsMonitorScene)
         )
-        context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
+        val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        ensureLtMigrated(prefs)
+        prefs.edit()
             .putString(slotKey(slotIndex, "lt_url"), sanitized.lowerThirdUrl)
             .putInt(slotKey(slotIndex, "lt_height_pct"), sanitized.lowerThirdHeightPercent)
             .putInt(slotKey(slotIndex, "lt_scale_pct"), sanitized.lowerThirdScalePercent)
@@ -521,7 +544,7 @@ object PlayerSettingsDialog {
         val ltUrlInput = createEditText(
             activity = activity,
             initialText = initial.lowerThirdUrl,
-            hint = SlotSettings.DEFAULT_LOWER_THIRD_URL,
+            hint = "Optional URL (leave blank to hide LT button)",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
             singleLine = true,
             density = density

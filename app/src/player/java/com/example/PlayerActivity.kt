@@ -583,6 +583,7 @@ class PlayerActivity : Activity() {
                 setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
                 setTextColor(createOverlayButtonTextColors())
                 background = createOverlayButtonBackground(density, active = false)
+                visibility = if (hasLowerThirdUrl()) View.VISIBLE else View.GONE
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -699,7 +700,7 @@ class PlayerActivity : Activity() {
             setContentView(rootLayout)
             enableFullScreenOverNotch()
             refreshTrayUi(autoHideIfPlaying = false)
-            if (PlayerSettingsStore.isLowerThirdEnabled(this, launcherSlotIndex)) {
+            if (hasLowerThirdUrl() && PlayerSettingsStore.isLowerThirdEnabled(this, launcherSlotIndex)) {
                 setLowerThirdVisible(visible = true, persist = false)
             }
             restartObsMonitor()
@@ -1041,9 +1042,7 @@ class PlayerActivity : Activity() {
         val currentTargetAlt = if (pendingHandoffSlot >= 0) pendingHandoffUsingAlt else usingAltPipeline
         val nextAlt = !currentTargetAlt
         val nextPipeline = if (nextAlt) altPipeline else primaryPipeline
-        if (isWsAutoEnabled()) {
-            setLowerThirdVisible(desiredLowerThirdForPipeline(nextAlt), persist = false)
-        }
+        setLowerThirdVisible(desiredLowerThirdForPipeline(nextAlt), persist = false)
         switchToPipeline(nextPipeline, nextAlt)
     }
 
@@ -1067,9 +1066,7 @@ class PlayerActivity : Activity() {
             usingAltPipeline = targetIsAlt
             pipeline = targetPipeline
             updateSwitchButtonUi()
-            if (isWsAutoEnabled()) {
-                setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
-            }
+            setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
             appendLogLine("[SWITCH] Direct switch on slot $activeSlot (Break-Before-Make)")
             launchPipeline(isRetry = false)
             return
@@ -1081,9 +1078,7 @@ class PlayerActivity : Activity() {
             usingAltPipeline = targetIsAlt
             pipeline = targetPipeline
             updateSwitchButtonUi()
-            if (isWsAutoEnabled()) {
-                setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
-            }
+            setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
             appendLogLine("[SWITCH] Dummy pre-roll surface unavailable -> Break-Before-Make")
             launchPipeline(isRetry = false)
             return
@@ -1185,9 +1180,7 @@ class PlayerActivity : Activity() {
                     lastErrorShort = null
 
                     appendLogLine("[SWITCH] Swapped slot $oldSlot -> $newSlot onto SurfaceView in ${elapsedMs}ms")
-                    if (isWsAutoEnabled()) {
-                        setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
-                    }
+                    setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
                     updateSwitchButtonUi()
                     refreshTrayUi(autoHideIfPlaying = true)
                     if (isWsAutoEnabled() && preferredIsAlt() != usingAltPipeline) {
@@ -1217,6 +1210,7 @@ class PlayerActivity : Activity() {
             } else {
                 failedPrimaryDuringOutage = true
             }
+            setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
             appendLogLine("[FAILOVER] Pre-roll for ${if (failedIsAlt) "OBS Fallback" else "Main"} failed ($reason); keeping current video & probing recovery")
             ensurePreferredProbeActive(immediate = false)
             return
@@ -1238,9 +1232,7 @@ class PlayerActivity : Activity() {
         pipeline = targetPipeline
         hasVideoFrame = false
         updateSwitchButtonUi()
-        if (isWsAutoEnabled()) {
-            setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
-        }
+        setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
 
         // startPipeline tears down the previous pipeline on activeSlot synchronously before launching
         launchPipeline(isRetry = false)
@@ -1294,8 +1286,8 @@ class PlayerActivity : Activity() {
             hasVideoFrame = true
             refreshTrayUi(autoHideIfPlaying = true)
         }
+        setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
         if (isWsAutoEnabled()) {
-            setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
             ensurePreferredProbeActive(immediate = false)
         }
     }
@@ -1417,9 +1409,14 @@ class PlayerActivity : Activity() {
         return if (eval != null) !eval.hasMatchingRtsp else true
     }
 
+    private fun hasLowerThirdUrl(): Boolean {
+        return playerSettings.lowerThirdUrl.isNotBlank()
+    }
+
     private fun desiredLowerThirdForPipeline(isAlt: Boolean): Boolean {
-        if (!isWsAutoEnabled()) return lowerThirdEnabled
+        if (!hasLowerThirdUrl()) return false
         if (isAlt) return false
+        if (!isWsAutoEnabled()) return playerSettings.lowerThirdEnabled
         val eval = if (obsWsConnected) lastObsEvaluation else null
         return eval?.hasMatchingBrowserSource ?: true
     }
@@ -2023,8 +2020,10 @@ class PlayerActivity : Activity() {
             if (!switchHasFocus && !ltToggleButton.hasFocus() && !settingsHasFocus) {
                 if (::switchButton.isInitialized && switchButton.visibility == View.VISIBLE) {
                     switchButton.requestFocus()
-                } else {
+                } else if (ltToggleButton.visibility == View.VISIBLE) {
                     ltToggleButton.requestFocus()
+                } else if (::settingsButton.isInitialized) {
+                    settingsButton.requestFocus()
                 }
             }
         }
@@ -2065,6 +2064,10 @@ class PlayerActivity : Activity() {
                     switchButton.visibility =
                         if (hasDualPipelines()) View.VISIBLE else View.GONE
                 }
+                if (::ltToggleButton.isInitialized) {
+                    ltToggleButton.visibility =
+                        if (hasLowerThirdUrl()) View.VISIBLE else View.GONE
+                }
                 if (!hasDualPipelines()) {
                     cancelStandbyProbe(stopSlot = true)
                     cancelDualReconnect(stopSlots = true)
@@ -2074,10 +2077,17 @@ class PlayerActivity : Activity() {
                 }
                 applyLowerThirdLayout(updated.lowerThirdHeightPercent, updated.lowerThirdScalePercent)
                 val wv = lowerThirdWebView
-                if (wv != null && lowerThirdLoaded && updated.lowerThirdUrl != lowerThirdLoadedUrl) {
+                if (!hasLowerThirdUrl()) {
+                    lowerThirdLoaded = false
+                    lowerThirdLoadedUrl = ""
+                    wv?.loadUrl("about:blank")
+                    setLowerThirdVisible(false, persist = false)
+                } else if (wv != null && lowerThirdLoaded && updated.lowerThirdUrl != lowerThirdLoadedUrl) {
                     lowerThirdLoadedUrl = updated.lowerThirdUrl
                     appendLogLine("[LT] Reloading URL: ${updated.lowerThirdUrl}")
                     wv.loadUrl(updated.lowerThirdUrl)
+                } else if (!isWsAutoEnabled()) {
+                    setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
                 }
                 appendLogLine(
                     "[SETTINGS] Slot ${launcherSlotIndex + 1}: LT height=${updated.lowerThirdHeightPercent}% scale=${updated.lowerThirdScalePercent}% | WS=${if (updated.obsWsEnabled) "ON(${updated.obsMonitorMode})" else "OFF"}"
@@ -2096,12 +2106,14 @@ class PlayerActivity : Activity() {
     }
 
     private fun toggleLowerThird() {
+        if (!hasLowerThirdUrl()) return
         setLowerThirdVisible(!lowerThirdEnabled)
     }
 
     private fun setLowerThirdVisible(visible: Boolean, persist: Boolean = true) {
         if (isClosing || isFinishing || isDestroyed) return
-        if (visible) {
+        val shouldShow = visible && hasLowerThirdUrl()
+        if (shouldShow) {
             val webView = ensureLowerThirdWebView() ?: return
             lowerThirdEnabled = true
             applyLowerThirdLayout(previewLtHeightPercent, previewLtScalePercent)
@@ -2117,9 +2129,12 @@ class PlayerActivity : Activity() {
             webView.visibility = View.VISIBLE
             trayContainer.bringToFront()
         } else {
+            val wasEnabled = lowerThirdEnabled
             lowerThirdEnabled = false
             lowerThirdWebView?.visibility = View.GONE
-            appendLogLine("[LT] Hidden")
+            if (wasEnabled) {
+                appendLogLine("[LT] Hidden")
+            }
         }
         if (persist) {
             playerSettings = playerSettings.copy(lowerThirdEnabled = lowerThirdEnabled)
