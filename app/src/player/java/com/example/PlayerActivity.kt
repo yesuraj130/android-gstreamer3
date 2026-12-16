@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -55,6 +56,7 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class PlayerActivity : Activity() {
 
@@ -69,7 +71,7 @@ class PlayerActivity : Activity() {
         private const val MAX_LOG_LINES = 400
         private const val TRAY_ANIM_MS = 220L
         private const val LIVE_STATS_INTERVAL_MS = 1_000L
-        private const val DEFAULT_LOWER_THIRD_URL = "https://verseviewserver.onrender.com/obs/2"
+        private const val MAX_WEBVIEW_TEXTURE_PX = 4096f
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -78,9 +80,11 @@ class PlayerActivity : Activity() {
 
     private var sessionId: Long = 0L
     private var primaryPipeline: String = ""
+    private var intentAltPipeline: String = ""
     private var altPipeline: String = ""
     private var usingAltPipeline = false
     private var pipeline: String = ""
+    private var playerSettings: PlayerSettings = PlayerSettings()
 
     private class DummySurfaceHolder(
         private val reader: ImageReader?,
@@ -155,6 +159,7 @@ class PlayerActivity : Activity() {
     private lateinit var statusDetailView: TextView
     private lateinit var switchButton: Button
     private lateinit var ltToggleButton: Button
+    private lateinit var settingsButton: Button
     private lateinit var liveStatsView: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var logTextView: TextView
@@ -162,6 +167,10 @@ class PlayerActivity : Activity() {
     private var lowerThirdWebView: WebView? = null
     private var lowerThirdEnabled = false
     private var lowerThirdLoaded = false
+    private var lowerThirdLoadedUrl: String = ""
+    private var previewLtHeightPercent: Int = PlayerSettings.DEFAULT_LT_HEIGHT_PERCENT
+    private var previewLtScalePercent: Int = PlayerSettings.DEFAULT_LT_SCALE_PERCENT
+    private var settingsDialog: Dialog? = null
     private val touchHitLocation = IntArray(2)
 
     private var baseHeaderPadH = 0
@@ -250,18 +259,23 @@ class PlayerActivity : Activity() {
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+            playerSettings = PlayerSettingsStore.load(this)
+            previewLtHeightPercent = playerSettings.lowerThirdHeightPercent
+            previewLtScalePercent = playerSettings.lowerThirdScalePercent
+
             primaryPipeline = intent?.getStringExtra(EXTRA_PIPELINE)
                 ?.replace("\r", " ")
                 ?.replace("\n", " ")
                 ?.trim()
                 .orEmpty()
 
-            altPipeline = intent?.getStringExtra(EXTRA_ALT_PIPELINE)
+            intentAltPipeline = intent?.getStringExtra(EXTRA_ALT_PIPELINE)
                 ?.replace("\r", " ")
                 ?.replace("\n", " ")
                 ?.trim()
                 .orEmpty()
 
+            altPipeline = resolveAltPipeline()
             pipeline = primaryPipeline
 
             if (pipeline.isEmpty()) {
@@ -422,6 +436,7 @@ class PlayerActivity : Activity() {
 
             val switchBtnId = View.generateViewId()
             val ltBtnId = View.generateViewId()
+            val settingsBtnId = View.generateViewId()
 
             switchButton = Button(this).apply {
                 id = switchBtnId
@@ -431,8 +446,8 @@ class PlayerActivity : Activity() {
                 typeface = Typeface.DEFAULT_BOLD
                 isFocusable = true
                 minHeight = (40 * density).toInt()
-                minWidth = (84 * density).toInt()
-                setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
+                minWidth = (76 * density).toInt()
+                setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
                 setTextColor(createOverlayButtonTextColors())
                 background = createOverlayButtonBackground(density, active = false)
                 visibility = if (altPipeline.isNotEmpty() && altPipeline != primaryPipeline) View.VISIBLE else View.GONE
@@ -440,7 +455,7 @@ class PlayerActivity : Activity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    marginStart = (10 * density).toInt()
+                    marginStart = (8 * density).toInt()
                 }
                 setOnClickListener {
                     triggerPipelineSwitch()
@@ -458,8 +473,8 @@ class PlayerActivity : Activity() {
                 typeface = Typeface.DEFAULT_BOLD
                 isFocusable = true
                 minHeight = (40 * density).toInt()
-                minWidth = (84 * density).toInt()
-                setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
+                minWidth = (76 * density).toInt()
+                setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
                 setTextColor(createOverlayButtonTextColors())
                 background = createOverlayButtonBackground(density, active = false)
                 layoutParams = LinearLayout.LayoutParams(
@@ -476,12 +491,38 @@ class PlayerActivity : Activity() {
                 }
             }
 
+            settingsButton = Button(this).apply {
+                id = settingsBtnId
+                text = "Set"
+                isAllCaps = false
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                isFocusable = true
+                minHeight = (40 * density).toInt()
+                minWidth = (56 * density).toInt()
+                setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
+                setTextColor(createOverlayButtonTextColors())
+                background = createOverlayButtonBackground(density, active = false)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = (8 * density).toInt()
+                }
+                setOnClickListener {
+                    openSettingsDialog()
+                }
+            }
+
             switchButton.nextFocusRightId = ltBtnId
             ltToggleButton.nextFocusLeftId = switchBtnId
+            ltToggleButton.nextFocusRightId = settingsBtnId
+            settingsButton.nextFocusLeftId = ltBtnId
 
             statusHeader.addView(statusTextColumn)
             statusHeader.addView(switchButton)
             statusHeader.addView(ltToggleButton)
+            statusHeader.addView(settingsButton)
 
             liveStatsView = TextView(this).apply {
                 typeface = Typeface.MONOSPACE
@@ -529,6 +570,12 @@ class PlayerActivity : Activity() {
             rootLayout.addView(surfaceView)
             rootLayout.addView(trayContainer)
             trayContainer.bringToFront()
+
+            rootLayout.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                    applyLowerThirdLayout(previewLtHeightPercent, previewLtScalePercent)
+                }
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 rootLayout.setOnApplyWindowInsetsListener { _, insets ->
@@ -1177,7 +1224,8 @@ class PlayerActivity : Activity() {
         syncLiveStatsVisibilityAndPolling()
         if (trayContainer.visibility == View.VISIBLE && ::ltToggleButton.isInitialized) {
             val switchHasFocus = ::switchButton.isInitialized && switchButton.hasFocus()
-            if (!switchHasFocus && !ltToggleButton.hasFocus()) {
+            val settingsHasFocus = ::settingsButton.isInitialized && settingsButton.hasFocus()
+            if (!switchHasFocus && !ltToggleButton.hasFocus() && !settingsHasFocus) {
                 if (::switchButton.isInitialized && switchButton.visibility == View.VISIBLE) {
                     switchButton.requestFocus()
                 } else {
@@ -1185,6 +1233,59 @@ class PlayerActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun resolveAltPipeline(): String {
+        val configuredObs = playerSettings.obsPipeline
+        return if (configuredObs.isNotEmpty() && configuredObs != primaryPipeline) {
+            configuredObs
+        } else {
+            intentAltPipeline
+        }
+    }
+
+    private fun openSettingsDialog() {
+        if (isClosing || isFinishing || isDestroyed) return
+        settingsDialog?.dismiss()
+        mainHandler.removeCallbacks(hideOverlayRunnable)
+
+        settingsDialog = PlayerSettingsDialog.show(
+            activity = this,
+            isLivePlayerOverlay = true,
+            onLiveLowerThirdPreview = { heightPct, scalePct ->
+                previewLtHeightPercent = heightPct
+                previewLtScalePercent = scalePct
+                applyLowerThirdLayout(heightPct, scalePct)
+            },
+            onSaved = { updated ->
+                playerSettings = updated
+                previewLtHeightPercent = updated.lowerThirdHeightPercent
+                previewLtScalePercent = updated.lowerThirdScalePercent
+                altPipeline = resolveAltPipeline()
+                if (::switchButton.isInitialized) {
+                    switchButton.visibility =
+                        if (altPipeline.isNotEmpty() && altPipeline != primaryPipeline) View.VISIBLE else View.GONE
+                }
+                applyLowerThirdLayout(updated.lowerThirdHeightPercent, updated.lowerThirdScalePercent)
+                val wv = lowerThirdWebView
+                if (wv != null && lowerThirdLoaded && updated.lowerThirdUrl != lowerThirdLoadedUrl) {
+                    lowerThirdLoadedUrl = updated.lowerThirdUrl
+                    appendLogLine("[LT] Reloading URL: ${updated.lowerThirdUrl}")
+                    wv.loadUrl(updated.lowerThirdUrl)
+                }
+                appendLogLine(
+                    "[SETTINGS] LT height=${updated.lowerThirdHeightPercent}% scale=${updated.lowerThirdScalePercent}%"
+                )
+            },
+            onDismissed = {
+                settingsDialog = null
+                if (!isClosing && !isFinishing && !isDestroyed &&
+                    !isEffectivelyExpanded() && hasVideoFrame && currentState == "PLAYING" && !reconnectScheduled
+                ) {
+                    showOverlayOnUserInput()
+                }
+            }
+        )
     }
 
     private fun toggleLowerThird() {
@@ -1196,10 +1297,13 @@ class PlayerActivity : Activity() {
         if (visible) {
             val webView = ensureLowerThirdWebView() ?: return
             lowerThirdEnabled = true
-            if (!lowerThirdLoaded) {
+            applyLowerThirdLayout(previewLtHeightPercent, previewLtScalePercent)
+            val targetUrl = playerSettings.lowerThirdUrl
+            if (!lowerThirdLoaded || lowerThirdLoadedUrl != targetUrl) {
                 lowerThirdLoaded = true
-                appendLogLine("[LT] Loading: $DEFAULT_LOWER_THIRD_URL")
-                webView.loadUrl(DEFAULT_LOWER_THIRD_URL)
+                lowerThirdLoadedUrl = targetUrl
+                appendLogLine("[LT] Loading: $targetUrl")
+                webView.loadUrl(targetUrl)
             } else {
                 appendLogLine("[LT] Shown")
             }
@@ -1211,6 +1315,51 @@ class PlayerActivity : Activity() {
             appendLogLine("[LT] Hidden")
         }
         updateLowerThirdButtonUi()
+    }
+
+    private fun applyLowerThirdLayout(heightPercent: Int, scalePercent: Int) {
+        val webView = lowerThirdWebView ?: return
+        if (!::rootLayout.isInitialized) return
+
+        val rootW = rootLayout.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val rootH = rootLayout.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels.coerceAtLeast(1)
+
+        val clampedHeight = heightPercent.coerceIn(
+            PlayerSettings.MIN_LT_HEIGHT_PERCENT,
+            PlayerSettings.MAX_LT_HEIGHT_PERCENT
+        )
+        val targetVisualH = (rootH * clampedHeight / 100f).roundToInt().coerceIn(1, rootH)
+
+        val requestedScale = (scalePercent.coerceIn(
+            PlayerSettings.MIN_LT_SCALE_PERCENT,
+            PlayerSettings.MAX_LT_SCALE_PERCENT
+        ) / 100f)
+
+        // Cap virtual backing size to 4096px for older 32-bit Android 6 GPUs while keeping full visual width
+        val minSafeScale = maxOf(
+            rootW / MAX_WEBVIEW_TEXTURE_PX,
+            targetVisualH / MAX_WEBVIEW_TEXTURE_PX
+        ).coerceAtMost(1f)
+        val effScale = requestedScale.coerceAtLeast(minSafeScale)
+
+        val virtualW = (rootW / effScale).roundToInt().coerceAtLeast(1)
+        val virtualH = (targetVisualH / effScale).roundToInt().coerceAtLeast(1)
+
+        val lp = (webView.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(virtualW, virtualH, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        val sizeChanged = lp.width != virtualW ||
+            lp.height != virtualH ||
+            lp.gravity != (Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        if (sizeChanged) {
+            lp.width = virtualW
+            lp.height = virtualH
+            lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            webView.layoutParams = lp
+        }
+        webView.pivotX = virtualW / 2f
+        webView.pivotY = virtualH.toFloat()
+        webView.scaleX = effScale
+        webView.scaleY = effScale
     }
 
     private fun ensureLowerThirdWebView(): WebView? {
@@ -1227,8 +1376,15 @@ class PlayerActivity : Activity() {
                 visibility = View.GONE
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 )
+                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    if (v.width > 0 && v.height > 0) {
+                        v.pivotX = v.width / 2f
+                        v.pivotY = v.height.toFloat()
+                    }
+                }
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -1242,7 +1398,7 @@ class PlayerActivity : Activity() {
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         if (!isClosing && !isFinishing && !isDestroyed) {
-                            appendLogLine("[LT] Loaded: ${url ?: DEFAULT_LOWER_THIRD_URL}")
+                            appendLogLine("[LT] Loaded: ${url ?: playerSettings.lowerThirdUrl}")
                         }
                     }
 
@@ -1276,7 +1432,7 @@ class PlayerActivity : Activity() {
                         error: SslError?
                     ) {
                         if (!isClosing && !isFinishing && !isDestroyed) {
-                            appendLogLine("[LT] SSL error (${error?.primaryError ?: -1}): ${error?.url ?: DEFAULT_LOWER_THIRD_URL}")
+                            appendLogLine("[LT] SSL error (${error?.primaryError ?: -1}): ${error?.url ?: playerSettings.lowerThirdUrl}")
                         }
                         super.onReceivedSslError(view, handler, error)
                     }
@@ -1290,6 +1446,7 @@ class PlayerActivity : Activity() {
                 trayContainer.bringToFront()
             }
             lowerThirdWebView = webView
+            applyLowerThirdLayout(previewLtHeightPercent, previewLtScalePercent)
             webView
         } catch (t: Throwable) {
             appendLogLine("[LT] WebView unavailable: ${t.javaClass.simpleName}: ${t.message}")
@@ -1473,7 +1630,8 @@ class PlayerActivity : Activity() {
 
                 if (isOverlayVisible() && (
                         (::switchButton.isInitialized && isTouchInsideView(switchButton, ev.rawX, ev.rawY)) ||
-                            (::ltToggleButton.isInitialized && isTouchInsideView(ltToggleButton, ev.rawX, ev.rawY))
+                            (::ltToggleButton.isInitialized && isTouchInsideView(ltToggleButton, ev.rawX, ev.rawY)) ||
+                            (::settingsButton.isInitialized && isTouchInsideView(settingsButton, ev.rawX, ev.rawY))
                     )
                 ) {
                     return super.dispatchTouchEvent(ev)
@@ -1771,6 +1929,11 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        try {
+            settingsDialog?.dismiss()
+        } catch (_: Throwable) {
+        }
+        settingsDialog = null
         closeSessionOnce()
         destroyLowerThirdWebView()
         super.onDestroy()

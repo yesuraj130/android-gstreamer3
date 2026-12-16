@@ -134,19 +134,24 @@ class MainActivity : Activity() {
                                 "Please enter a GStreamer pipeline before pressing Start."
                             )
                         } else {
-                            val altIndex = when (index) {
-                                0 -> 1
-                                1 -> 0
-                                2 -> 0
-                                3 -> 4
-                                else -> 3
+                            val configuredObs = PlayerSettingsStore.load(this@MainActivity).obsPipeline
+                            val altPipeline = if (configuredObs.isNotEmpty() && configuredObs != pipeline) {
+                                configuredObs
+                            } else {
+                                val altIndex = when (index) {
+                                    0 -> 1
+                                    1 -> 0
+                                    2 -> 0
+                                    3 -> 4
+                                    else -> 3
+                                }
+                                editTexts[altIndex]?.text?.toString()
+                                    ?.replace("\r", " ")
+                                    ?.replace("\n", " ")
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: DEFAULT_PIPELINES[altIndex]
                             }
-                            val altPipeline = editTexts[altIndex]?.text?.toString()
-                                ?.replace("\r", " ")
-                                ?.replace("\n", " ")
-                                ?.trim()
-                                ?.takeIf { it.isNotEmpty() }
-                                ?: DEFAULT_PIPELINES[altIndex]
                             prefs.edit()
                                 .putString(KEY_LAST_PLAYED, pipeline)
                                 .putString(KEY_LAST_PLAYED_ALT, altPipeline)
@@ -167,6 +172,17 @@ class MainActivity : Activity() {
             root.addView(row)
         }
 
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = pad / 2
+            }
+        }
+
         val bootCheckBox = CheckBox(this).apply {
             id = View.generateViewId()
             isChecked = prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false)
@@ -174,11 +190,10 @@ class MainActivity : Activity() {
             background = createInputBackground(density)
             setPadding(pad * 2, pad, pad * 2, pad)
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = pad / 2
-            }
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
             setOnCheckedChangeListener { _, isChecked ->
                 prefs.edit().putBoolean(KEY_AUTO_START_ON_BOOT, isChecked).apply()
                 updateAutoStartLabel(this, isChecked)
@@ -189,9 +204,36 @@ class MainActivity : Activity() {
         }
         autoStartCheckBox = bootCheckBox
         updateAutoStartLabel(bootCheckBox, bootCheckBox.isChecked)
-        root.addView(bootCheckBox)
 
-        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows and boot toggle
+        val settingsButton = Button(this).apply {
+            id = View.generateViewId()
+            text = "Settings"
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            background = createStartButtonBackground(density)
+            setTextColor(createStartButtonTextColors())
+            setPadding(pad * 3, pad, pad * 3, pad)
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = pad
+            }
+            setOnClickListener {
+                PlayerSettingsDialog.show(
+                    activity = this@MainActivity,
+                    isLivePlayerOverlay = false,
+                    onSaved = { }
+                )
+            }
+        }
+
+        bottomRow.addView(bootCheckBox)
+        bottomRow.addView(settingsButton)
+        root.addView(bottomRow)
+
+        // Explicit D-pad focus wiring so Android TV remote navigation moves cleanly across all 5 rows, boot toggle, and settings
         for (i in 0 until ROW_COUNT) {
             val btn = startButtons[i] ?: continue
             val edt = editTexts[i] ?: continue
@@ -208,10 +250,13 @@ class MainActivity : Activity() {
                 edt.nextFocusDownId = editTexts[i + 1]!!.id
             } else {
                 btn.nextFocusDownId = bootCheckBox.id
-                edt.nextFocusDownId = bootCheckBox.id
+                edt.nextFocusDownId = settingsButton.id
             }
         }
         bootCheckBox.nextFocusUpId = startButtons[ROW_COUNT - 1]!!.id
+        bootCheckBox.nextFocusRightId = settingsButton.id
+        settingsButton.nextFocusLeftId = bootCheckBox.id
+        settingsButton.nextFocusUpId = editTexts[ROW_COUNT - 1]!!.id
 
         setContentView(root)
         enableExtendOverNotch()
@@ -220,7 +265,12 @@ class MainActivity : Activity() {
 
         if (!hasPendingCrash && savedInstanceState == null) {
             val lastPlayed = prefs.getString(KEY_LAST_PLAYED, null)?.trim()
-            val lastPlayedAlt = prefs.getString(KEY_LAST_PLAYED_ALT, null)?.trim().orEmpty()
+            val configuredObs = PlayerSettingsStore.load(this).obsPipeline
+            val lastPlayedAlt = if (configuredObs.isNotEmpty() && configuredObs != lastPlayed) {
+                configuredObs
+            } else {
+                prefs.getString(KEY_LAST_PLAYED_ALT, null)?.trim().orEmpty()
+            }
             if (!lastPlayed.isNullOrEmpty()) {
                 try {
                     launchPlayer(lastPlayed, lastPlayedAlt)
