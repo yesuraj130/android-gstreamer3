@@ -73,6 +73,9 @@ class PlayerActivity : Activity() {
         private const val PROBE_MAX_INTERVAL_MS = 10_000L
         private const val PROBE_TIMEOUT_MS = 5_000L
         private const val DUAL_PROBE_TIMEOUT_MS = 5_000L
+        private const val OBS_RAPID_SWITCH_WINDOW_MS = 120_000L
+        private const val OBS_RAPID_SWITCH_THRESHOLD = 3
+        private const val OBS_RAPID_SWITCH_DEBOUNCE_MS = 300L
         private const val MAX_LOG_LINES = 400
         private const val TRAY_ANIM_MS = 220L
         private const val LIVE_STATS_INTERVAL_MS = 1_000L
@@ -165,6 +168,8 @@ class PlayerActivity : Activity() {
     private var lastObsEvaluation: ObsSceneEvaluation? = null
     private var failedPrimaryDuringOutage = false
     private var failedAltDuringOutage = false
+    private val recentObsSwitchTimestamps = ArrayDeque<Long>(8)
+    private var obsDebounceScheduled = false
 
     private var probeWaitScheduled = false
     private var probeActiveSlot = -1
@@ -279,6 +284,13 @@ class PlayerActivity : Activity() {
         if (isClosing || isFinishing || isDestroyed) return@Runnable
         if (pendingHandoffSlot >= 0 && !handoffPromoting) {
             handleHandoffFailure("timed out after ${HANDOFF_TIMEOUT_MS}ms waiting for first frame")
+        }
+    }
+
+    private val obsSwitchDebounceRunnable = Runnable {
+        obsDebounceScheduled = false
+        if (!isClosing && !isFinishing && !isDestroyed) {
+            applyAutoPreference(bypassDebounce = true)
         }
     }
 
@@ -1025,6 +1037,7 @@ class PlayerActivity : Activity() {
         if (handoffPromoting || probePromoting) return
         if (!hasDualPipelines()) return
 
+        clearObsSwitchDebounce()
         val currentTargetAlt = if (pendingHandoffSlot >= 0) pendingHandoffUsingAlt else usingAltPipeline
         val nextAlt = !currentTargetAlt
         val nextPipeline = if (nextAlt) altPipeline else primaryPipeline
@@ -1114,6 +1127,13 @@ class PlayerActivity : Activity() {
         if (handoffPromoting || newSlot != pendingHandoffSlot || newOpGen != pendingHandoffOpGen) return
 
         mainHandler.removeCallbacks(handoffTimeoutRunnable)
+        if (isWsAutoEnabled() && preferredIsAlt() != pendingHandoffUsingAlt) {
+            appendLogLine("[SWITCH] OBS changed back before 1st frame -> keeping current stream & dropping standby")
+            cancelPendingHandoff(stopStandby = true)
+            applyAutoPreference(bypassDebounce = true)
+            return
+        }
+
         val realSurface = if (surfaceReady && ::surfaceView.isInitialized) surfaceView.holder.surface else null
         if (realSurface == null || !realSurface.isValid) {
             handleHandoffFailure("live SurfaceView not ready")
@@ -1170,7 +1190,11 @@ class PlayerActivity : Activity() {
                     }
                     updateSwitchButtonUi()
                     refreshTrayUi(autoHideIfPlaying = true)
-                    ensurePreferredProbeActive()
+                    if (isWsAutoEnabled() && preferredIsAlt() != usingAltPipeline) {
+                        applyAutoPreference()
+                    } else {
+                        ensurePreferredProbeActive()
+                    }
                 } else {
                     handleHandoffFailure("surface rebind failed")
                 }
@@ -1183,6 +1207,11 @@ class PlayerActivity : Activity() {
         val failedIsAlt = pendingHandoffUsingAlt
         if (isWsAutoEnabled() && hasVideoFrame && currentState == "PLAYING") {
             cancelPendingHandoff(stopStandby = true)
+            if (preferredIsAlt() != failedIsAlt) {
+                appendLogLine("[SWITCH] Pre-roll ended ($reason) and OBS already prefers current stream")
+                applyAutoPreference(bypassDebounce = true)
+                return
+            }
             if (failedIsAlt) {
                 failedAltDuringOutage = true
             } else {
@@ -1481,11 +1510,25 @@ class PlayerActivity : Activity() {
     }
 
     private fun stopObsMonitor() {
+        clearObsSwitchDebounce()
         obsMonitor?.stop()
         obsMonitor = null
     }
 
-    private fun applyAutoPreference() {
+    private fun clearObsSwitchDebounce() {
+        obsDebounceScheduled = false
+        mainHandler.removeCallbacks(obsSwitchDebounceRunnable)
+    }
+
+    private fun pruneOldObsSwitchTimestamps(nowMs: Long) {
+        while (recentObsSwitchTimestamps.isNotEmpty() &&
+            (nowMs - recentObsSwitchTimestamps.first()) > OBS_RAPID_SWITCH_WINDOW_MS
+        ) {
+            recentObsSwitchTimestamps.removeFirst()
+        }
+    }
+
+    private fun applyAutoPreference(bypassDebounce: Boolean = false) {
         if (isClosing || isFinishing || isDestroyed || !isWsAutoEnabled()) return
 
         val wantAlt = preferredIsAlt()
@@ -1493,13 +1536,16 @@ class PlayerActivity : Activity() {
         val wantLt = desiredLowerThirdForPipeline(wantAlt)
 
         if (dualReconnectActive) {
+            clearObsSwitchDebounce()
             setLowerThirdVisible(wantLt, persist = false)
             return
         }
 
-        if (pendingHandoffSlot >= 0) {
-            if (pendingHandoffUsingAlt != wantAlt && surfaceReady) {
-                switchToPipeline(wantPipeline, wantAlt)
+        if (pendingHandoffSlot >= 0 || handoffPromoting) {
+            // Keep standby pre-roll undisturbed until 1st frame / handoff completion;
+            // recheck will happen immediately once that finishes.
+            if (!handoffPromoting && usingAltPipeline == wantAlt && lowerThirdEnabled != wantLt) {
+                setLowerThirdVisible(wantLt, persist = false)
             }
             return
         }
@@ -1507,14 +1553,32 @@ class PlayerActivity : Activity() {
         if (usingAltPipeline != wantAlt) {
             val preferredMarkedFailed = if (wantAlt) failedAltDuringOutage else failedPrimaryDuringOutage
             if (preferredMarkedFailed && hasVideoFrame) {
+                clearObsSwitchDebounce()
                 ensurePreferredProbeActive(immediate = true)
             } else if (surfaceReady) {
+                val nowMs = SystemClock.elapsedRealtime()
+                pruneOldObsSwitchTimestamps(nowMs)
+                if (!bypassDebounce && recentObsSwitchTimestamps.size >= OBS_RAPID_SWITCH_THRESHOLD) {
+                    val alreadyScheduled = obsDebounceScheduled
+                    obsDebounceScheduled = true
+                    mainHandler.removeCallbacks(obsSwitchDebounceRunnable)
+                    mainHandler.postDelayed(obsSwitchDebounceRunnable, OBS_RAPID_SWITCH_DEBOUNCE_MS)
+                    if (!alreadyScheduled) {
+                        appendLogLine(
+                            "[OBS-MON] Rapid switching (${recentObsSwitchTimestamps.size}/2m) -> debouncing ${OBS_RAPID_SWITCH_DEBOUNCE_MS}ms"
+                        )
+                    }
+                    return
+                }
+                clearObsSwitchDebounce()
+                recentObsSwitchTimestamps.addLast(nowMs)
                 switchToPipeline(wantPipeline, wantAlt)
             }
             return
         }
 
-        // Already playing the preferred pipeline: stop any recovery probe & sync LT immediately
+        // Already playing the preferred pipeline: cancel any pending debounce/probe & sync LT immediately
+        clearObsSwitchDebounce()
         cancelStandbyProbe(stopSlot = true)
         if (lowerThirdEnabled != wantLt) {
             setLowerThirdVisible(wantLt, persist = false)
@@ -2580,6 +2644,7 @@ class PlayerActivity : Activity() {
         mainHandler.removeCallbacks(stablePlayingRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
         mainHandler.removeCallbacks(handoffTimeoutRunnable)
+        clearObsSwitchDebounce()
         mainHandler.removeCallbacks(probeStartRunnable)
         mainHandler.removeCallbacks(probeTimeoutRunnable)
         mainHandler.removeCallbacks(dualTimeoutRunnable)
