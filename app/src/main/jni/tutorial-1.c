@@ -498,6 +498,13 @@ static GstPadProbeReturn first_frame_probe_cb(GstPad *pad, GstPadProbeInfo *info
     return GST_PAD_PROBE_REMOVE;
 }
 
+static GstPadProbeReturn drop_buffer_probe_cb(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
+    (void)pad;
+    (void)info;
+    (void)user_data;
+    return GST_PAD_PROBE_DROP;
+}
+
 static void attach_first_frame_probe_to_element(GstElement *elem, int slot, uint32_t gen) {
     if (elem == NULL) return;
     GstPad *sink_pad = gst_element_get_static_pad(elem, "sink");
@@ -1377,13 +1384,13 @@ Java_com_example_gstreamer_GStreamerBridge_nativeCompleteHandoff(
 
 /*
  * Bind a single active slot's GstVideoOverlay to a Surface (dummy ImageReader or real SurfaceView),
- * optionally triggering gst_video_overlay_expose(). Used sequentially by swapLiveSurfaces so the old
- * slot finishes disconnecting from the real SurfaceView before the new slot attaches to it.
+ * optionally quiescing incoming video frames at the sink pad while glimagesink swaps EGL windows
+ * so show_frame() cannot race with the GL thread's window rebind (gst_memory_unmap crash).
  */
 JNIEXPORT jboolean JNICALL
 Java_com_example_gstreamer_GStreamerBridge_nativeBindSlotSurface(
     JNIEnv *env, jobject thiz,
-    jint slot_j, jlong expected_gen_j, jobject surface, jboolean expose) {
+    jint slot_j, jlong expected_gen_j, jobject surface, jboolean expose, jboolean quiesce_pad) {
 
     int slot = sanitize_slot(slot_j);
     uint32_t expected_gen = sanitize_gen((uint32_t)expected_gen_j);
@@ -1409,6 +1416,35 @@ Java_com_example_gstreamer_GStreamerBridge_nativeBindSlotSurface(
         return JNI_FALSE;
     }
 
+    GstElement *overlay = gst_bin_get_by_interface(GST_BIN(pipe), GST_TYPE_VIDEO_OVERLAY);
+    if (overlay == NULL) {
+        LOGW("BindSlotSurface[slot=%d]: no GstVideoOverlay found", slot);
+        ANativeWindow_release(new_win);
+        gst_object_unref(pipe);
+        return JNI_FALSE;
+    }
+
+    GstElement *sink_elem = NULL;
+    GstPad *sink_pad = NULL;
+    gulong drop_probe_id = 0;
+    if (quiesce_pad) {
+        sink_elem = find_video_sink_element(pipe);
+        if (sink_elem == NULL) {
+            sink_elem = GST_ELEMENT(gst_object_ref(overlay));
+        }
+        sink_pad = gst_element_get_static_pad(sink_elem, "sink");
+        if (sink_pad != NULL) {
+            drop_probe_id = gst_pad_add_probe(
+                sink_pad,
+                GST_PAD_PROBE_TYPE_BUFFER,
+                drop_buffer_probe_cb,
+                NULL,
+                NULL);
+            /* Let any in-flight show_frame() complete before changing the GL window */
+            usleep(8000);
+        }
+    }
+
     pthread_mutex_lock(&s->window_mutex);
     if (s->current_native_window != NULL) {
         ANativeWindow_release(s->current_native_window);
@@ -1417,23 +1453,29 @@ Java_com_example_gstreamer_GStreamerBridge_nativeBindSlotSurface(
     ANativeWindow_acquire(new_win);
     pthread_mutex_unlock(&s->window_mutex);
 
-    GstElement *overlay = gst_bin_get_by_interface(GST_BIN(pipe), GST_TYPE_VIDEO_OVERLAY);
-    gboolean rebound = FALSE;
-    if (overlay != NULL) {
-        LOGI("BindSlotSurface[slot=%d]: binding ANativeWindow %p (expose=%d)", slot, new_win, (int)expose);
-        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(overlay), (guintptr)new_win);
-        if (expose) {
-            gst_video_overlay_expose(GST_VIDEO_OVERLAY(overlay));
-        }
-        gst_object_unref(overlay);
-        rebound = TRUE;
-    } else {
-        LOGW("BindSlotSurface[slot=%d]: no GstVideoOverlay found", slot);
+    LOGI("BindSlotSurface[slot=%d]: binding ANativeWindow %p (expose=%d, quiesce=%d)",
+        slot, new_win, (int)expose, (int)quiesce_pad);
+    gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(overlay), (guintptr)new_win);
+    if (expose) {
+        gst_video_overlay_expose(GST_VIDEO_OVERLAY(overlay));
     }
 
+    if (drop_probe_id != 0 && sink_pad != NULL) {
+        /* Give glimagesink's GL thread time to swap EGLSurface before resuming show_frame() */
+        usleep(25000);
+        gst_pad_remove_probe(sink_pad, drop_probe_id);
+    }
+    if (sink_pad != NULL) {
+        gst_object_unref(sink_pad);
+    }
+    if (sink_elem != NULL) {
+        gst_object_unref(sink_elem);
+    }
+
+    gst_object_unref(overlay);
     ANativeWindow_release(new_win);
     gst_object_unref(pipe);
-    return rebound ? JNI_TRUE : JNI_FALSE;
+    return JNI_TRUE;
 }
 
 /*

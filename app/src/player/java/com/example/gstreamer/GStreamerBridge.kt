@@ -28,7 +28,8 @@ object GStreamerBridge {
         slot: Int,
         expectedGen: Long,
         surface: Surface,
-        expose: Boolean
+        expose: Boolean,
+        quiescePad: Boolean
     ): Boolean
     private external fun nativeGetLiveStatsForSlot(slot: Int): String?
 
@@ -354,7 +355,8 @@ object GStreamerBridge {
                         safeOld,
                         oldExpectedGen and GEN_MASK,
                         oldDummySurface,
-                        false
+                        expose = false,
+                        quiescePad = true
                     )
                     if (parkedOld) {
                         synchronized(cachedSurfaces) {
@@ -377,7 +379,8 @@ object GStreamerBridge {
                             safeNew,
                             newExpectedGen and GEN_MASK,
                             realSurface,
-                            true
+                            expose = false,
+                            quiescePad = true
                         )
                         if (ok) {
                             synchronized(cachedSurfaces) {

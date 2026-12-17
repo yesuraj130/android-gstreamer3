@@ -81,7 +81,7 @@ class PlayerActivity : Activity() {
         private const val MAX_LOG_LINES = 400
         private const val TRAY_ANIM_MS = 220L
         private const val LIVE_STATS_INTERVAL_MS = 1_000L
-        private const val LIVE_SWAP_DETACH_EVENT_TIMEOUT_MS = 150L
+        private const val LIVE_SWAP_DETACH_EVENT_TIMEOUT_MS = 350L
         private const val DUMMY_RELEASE_DELAY_MS = 350L
         private const val MAX_WEBVIEW_TEXTURE_PX = 4096f
     }
