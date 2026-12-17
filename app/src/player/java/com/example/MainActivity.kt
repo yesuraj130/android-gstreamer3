@@ -11,8 +11,11 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -20,9 +23,11 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TextView
 import com.example.gstreamer.GStreamerBridge
 
 class MainActivity : Activity() {
@@ -45,7 +50,33 @@ class MainActivity : Activity() {
         )
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var autoStartCheckBox: CheckBox? = null
+    private var crashReconnectBanner: LinearLayout? = null
+    private var crashStatusTitleView: TextView? = null
+    private var crashStatusDetailView: TextView? = null
+    private var pendingCrashSession: CrashGuard.ActivePlayerSession? = null
+    private var crashReconnectSecondsLeft: Int = 0
+
+    private val crashReconnectTickRunnable = object : Runnable {
+        override fun run() {
+            val session = pendingCrashSession ?: return
+            if (isFinishing || isDestroyed) return
+            if (crashReconnectSecondsLeft > 0) {
+                crashStatusTitleView?.text = "RECONNECTING in ${crashReconnectSecondsLeft}s..."
+                crashReconnectSecondsLeft--
+                mainHandler.postDelayed(this, 1_000L)
+            } else {
+                pendingCrashSession = null
+                crashReconnectBanner?.visibility = View.GONE
+                try {
+                    launchPlayer(session.slotIndex, session.pipeline, session.altPipeline)
+                } catch (t: Throwable) {
+                    CrashGuard.showErrorDialog(this@MainActivity, "Reconnect Error", t)
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -294,12 +325,120 @@ class MainActivity : Activity() {
         settingsButton.nextFocusLeftId = bootCheckBox.id
         settingsButton.nextFocusUpId = slotSettingsButtons[ROW_COUNT - 1]!!.id
 
-        setContentView(root)
+        val outerRoot = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        outerRoot.addView(root)
+
+        val bannerPadH = (16 * density).toInt()
+        val bannerPadV = (10 * density).toInt()
+        val reconnectBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E60A0E12"))
+            setPadding(bannerPadH, bannerPadV, bannerPadH, bannerPadV)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+        val bannerTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+        val statusTitleView = TextView(this).apply {
+            setTextColor(Color.parseColor("#FFFFAB00"))
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            text = "RECONNECTING..."
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val statusDetailView = TextView(this).apply {
+            setTextColor(Color.parseColor("#FFFFCDD2"))
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (2 * density).toInt()
+            }
+        }
+        bannerTextCol.addView(statusTitleView)
+        bannerTextCol.addView(statusDetailView)
+
+        val cancelReconnectBtn = Button(this).apply {
+            id = View.generateViewId()
+            text = "Cancel"
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            isFocusable = true
+            minHeight = (40 * density).toInt()
+            background = createStartButtonBackground(density)
+            setTextColor(createStartButtonTextColors())
+            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (8 * density).toInt()
+            }
+            nextFocusDownId = startButtons[0]!!.id
+            setOnClickListener {
+                cancelCrashReconnect()
+                CrashGuard.clearPlayerSessionActive(this@MainActivity)
+                startButtons[0]?.requestFocus()
+            }
+        }
+        startButtons[0]?.nextFocusUpId = cancelReconnectBtn.id
+        editTexts[0]?.nextFocusUpId = cancelReconnectBtn.id
+        slotSettingsButtons[0]?.nextFocusUpId = cancelReconnectBtn.id
+
+        reconnectBanner.addView(bannerTextCol)
+        reconnectBanner.addView(cancelReconnectBtn)
+        outerRoot.addView(reconnectBanner)
+
+        crashReconnectBanner = reconnectBanner
+        crashStatusTitleView = statusTitleView
+        crashStatusDetailView = statusDetailView
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            outerRoot.setOnApplyWindowInsetsListener { _, insets ->
+                val topCutout = insets.displayCutout?.safeInsetTop ?: 0
+                reconnectBanner.setPadding(bannerPadH, bannerPadV + topCutout, bannerPadH, bannerPadV)
+                insets
+            }
+        }
+
+        setContentView(outerRoot)
         enableExtendOverNotch()
         startButtons[0]?.requestFocus()
         val hasPendingCrash = CrashGuard.consumePendingCrash(this)
+        val crashedSession = if (!hasPendingCrash) {
+            CrashGuard.consumeUnexpectedPlayerCrash(this, savedInstanceState != null)
+        } else {
+            null
+        }
 
-        if (!hasPendingCrash && savedInstanceState == null) {
+        if (crashedSession != null) {
+            startCrashReconnectCountdown(crashedSession)
+        } else if (!hasPendingCrash && savedInstanceState == null) {
             val lastPlayed = prefs.getString(KEY_LAST_PLAYED, null)?.trim()
             val lastSlot = prefs.getInt(KEY_LAST_PLAYED_SLOT, 0).coerceIn(0, ROW_COUNT - 1)
             val lastPlayedAlt = PlayerSettingsStore.loadSlot(this, lastSlot).obsPipeline
@@ -315,7 +454,24 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startCrashReconnectCountdown(session: CrashGuard.ActivePlayerSession) {
+        cancelCrashReconnect()
+        pendingCrashSession = session
+        crashReconnectSecondsLeft = ((session.retryDelayMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+        crashStatusDetailView?.text = "Slot ${session.slotIndex + 1} (${session.reason})"
+        crashReconnectBanner?.visibility = View.VISIBLE
+        crashReconnectBanner?.bringToFront()
+        mainHandler.post(crashReconnectTickRunnable)
+    }
+
+    private fun cancelCrashReconnect() {
+        mainHandler.removeCallbacks(crashReconnectTickRunnable)
+        pendingCrashSession = null
+        crashReconnectBanner?.visibility = View.GONE
+    }
+
     private fun launchPlayer(slotIndex: Int, pipeline: String, altPipeline: String = "") {
+        cancelCrashReconnect()
         val intent = Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_SLOT_INDEX, slotIndex)
             putExtra(PlayerActivity.EXTRA_PIPELINE, pipeline)
@@ -377,6 +533,11 @@ class MainActivity : Activity() {
     override fun onPause() {
         CrashGuard.setActiveActivity(null)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(crashReconnectTickRunnable)
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION")

@@ -272,6 +272,7 @@ class PlayerActivity : Activity() {
         if (!isClosing && currentState == "PLAYING" && !reconnectScheduled) {
             currentRetryDelayMs = INITIAL_RETRY_DELAY_MS
             lastErrorShort = null
+            CrashGuard.resetPlayerCrashBackoff(this@PlayerActivity)
         }
     }
 
@@ -398,6 +399,8 @@ class PlayerActivity : Activity() {
                 }
                 return
             }
+
+            CrashGuard.markPlayerSessionActive(this, launcherSlotIndex, primaryPipeline, altPipeline)
 
             val density = resources.displayMetrics.density
             baseHeaderPadH = (16 * density).toInt()
@@ -3214,6 +3217,7 @@ class PlayerActivity : Activity() {
     private fun closeSessionOnce() {
         if (isClosing) return
         isClosing = true
+        CrashGuard.clearPlayerSessionActive(this)
         stopObsMonitor()
         cancelPendingTimers()
         releaseWifiLock()
