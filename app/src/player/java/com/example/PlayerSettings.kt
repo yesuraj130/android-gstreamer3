@@ -53,7 +53,8 @@ data class SlotSettings(
     val obsPipeline: String = "",
     val obsWsEnabled: Boolean = false,
     val obsMonitorMode: String = MONITOR_MODE_PROGRAM,
-    val obsMonitorScene: String = ""
+    val obsMonitorScene: String = "",
+    val keepBothPipelinesLive: Boolean = false
 ) {
     companion object {
         const val DEFAULT_LOWER_THIRD_URL = "https://verseviewserver.onrender.com/obs/2"
@@ -165,6 +166,7 @@ object PlayerSettingsStore {
         val obsMonitorScene = cleanSingleLine(
             prefs.getString(slotKey(slotIndex, "obs_monitor_scene"), null) ?: legacyScene
         )
+        val keepBothLive = prefs.getBoolean(slotKey(slotIndex, "keep_both_live"), false)
 
         return SlotSettings(
             lowerThirdUrl = url,
@@ -174,7 +176,8 @@ object PlayerSettingsStore {
             obsPipeline = obsPipeline,
             obsWsEnabled = obsWsEnabled,
             obsMonitorMode = obsMonitorMode,
-            obsMonitorScene = obsMonitorScene
+            obsMonitorScene = obsMonitorScene,
+            keepBothPipelinesLive = keepBothLive
         )
     }
 
@@ -209,6 +212,7 @@ object PlayerSettingsStore {
             .putBoolean(slotKey(slotIndex, "obs_ws_enabled"), sanitized.obsWsEnabled)
             .putString(slotKey(slotIndex, "obs_monitor_mode"), sanitized.obsMonitorMode)
             .putString(slotKey(slotIndex, "obs_monitor_scene"), sanitized.obsMonitorScene)
+            .putBoolean(slotKey(slotIndex, "keep_both_live"), sanitized.keepBothPipelinesLive)
             .apply()
         return sanitized
     }
@@ -657,6 +661,23 @@ object PlayerSettingsDialog {
         }
         form.addView(obsPipelineInput)
 
+        val keepBothLiveCheck = CheckBox(activity).apply {
+            text = "Keep both pipelines live (surface switch only)"
+            isChecked = initial.keepBothPipelinesLive
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            isFocusable = true
+            background = createMainInputBackground(density)
+            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = gap
+            }
+        }
+        form.addView(keepBothLiveCheck)
+
         val scrollView = ScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
@@ -687,7 +708,8 @@ object PlayerSettingsDialog {
                         obsPipeline = obsPipelineInput.text.toString(),
                         obsWsEnabled = obsWsEnabledCheck.isChecked,
                         obsMonitorMode = selectedMonitorMode,
-                        obsMonitorScene = obsSceneInput.text.toString()
+                        obsMonitorScene = obsSceneInput.text.toString(),
+                        keepBothPipelinesLive = keepBothLiveCheck.isChecked
                     )
                 )
                 saved = true

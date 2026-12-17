@@ -179,6 +179,16 @@ class PlayerActivity : Activity() {
     private var probeDummySurface: DummySurfaceHolder? = null
     private var probeRetryDelayMs = PROBE_INITIAL_INTERVAL_MS
 
+    private var liveStandbySlot = -1
+    private var liveStandbyOpGen = 0L
+    private var liveStandbyIsAlt = false
+    private var liveStandbyReady = false
+    private var liveStandbyPromoting = false
+    private var liveStandbySwapWhenReady = false
+    private var liveStandbyDummy: DummySurfaceHolder? = null
+    private var liveStandbyWaitScheduled = false
+    private var liveStandbyRetryDelayMs = PROBE_INITIAL_INTERVAL_MS
+
     private var dualReconnectActive = false
     private var dualCountdownScheduled = false
     private var dualWinningSlot = -1
@@ -308,6 +318,13 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private val liveStandbyStartRunnable = Runnable {
+        liveStandbyWaitScheduled = false
+        if (!isClosing && !isFinishing && !isDestroyed) {
+            startLiveStandbySlot()
+        }
+    }
+
     private val dualTimeoutRunnable = Runnable {
         if (isClosing || isFinishing || isDestroyed) return@Runnable
         if (dualReconnectActive && !dualCountdownScheduled && dualWinningSlot < 0) {
@@ -378,6 +395,8 @@ class PlayerActivity : Activity() {
                                 appendLogLine(if (slot == 0) "[DUAL-MAIN] $message" else "[DUAL-OBS] $message")
                             slot == probeActiveSlot && gen == probeOpGen ->
                                 appendLogLine("[PROBE] $message")
+                            slot == liveStandbySlot && gen == liveStandbyOpGen ->
+                                appendLogLine("[STBY] $message")
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen ->
                                 appendLogLine("[PRE] $message")
                             !dualReconnectActive && slot == activeSlot && gen == activeOpGen ->
@@ -396,6 +415,11 @@ class PlayerActivity : Activity() {
                             slot == probeActiveSlot && gen == probeOpGen -> {
                                 if (!probePromoting) {
                                     onStandbyProbeFailed(slot, gen, message)
+                                }
+                            }
+                            slot == liveStandbySlot && gen == liveStandbyOpGen -> {
+                                if (!liveStandbyPromoting) {
+                                    onLiveStandbyFailed(slot, gen, message)
                                 }
                             }
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen -> {
@@ -431,6 +455,11 @@ class PlayerActivity : Activity() {
                                     onStandbyProbeFailed(slot, gen, "Stream ended (EOS)")
                                 }
                             }
+                            slot == liveStandbySlot && gen == liveStandbyOpGen -> {
+                                if (!liveStandbyPromoting) {
+                                    onLiveStandbyFailed(slot, gen, "Stream ended (EOS)")
+                                }
+                            }
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen -> {
                                 if (!handoffPromoting) {
                                     handleHandoffFailure("Stream ended (EOS)")
@@ -453,6 +482,11 @@ class PlayerActivity : Activity() {
                             slot == probeActiveSlot && gen == probeOpGen -> {
                                 if (!probePromoting) {
                                     promoteStandbyProbe(slot, gen)
+                                }
+                            }
+                            slot == liveStandbySlot && gen == liveStandbyOpGen -> {
+                                if (!liveStandbyPromoting) {
+                                    onLiveStandbyFirstFrame(slot, gen)
                                 }
                             }
                             slot == pendingHandoffSlot && gen == pendingHandoffOpGen -> {
@@ -918,6 +952,8 @@ class PlayerActivity : Activity() {
                         if (!initialLaunchStarted && !reconnectScheduled) {
                             initialLaunchStarted = true
                             launchPipeline(isRetry = false)
+                        } else if (hasVideoFrame && !reconnectScheduled && !dualReconnectActive && isAlwaysLiveMode()) {
+                            ensureLiveStandbyStarted(immediate = true)
                         }
                     } catch (t: Throwable) {
                         CrashGuard.showErrorDialog(this@PlayerActivity, "Surface Error", t)
@@ -937,7 +973,7 @@ class PlayerActivity : Activity() {
                                 )
                             }
                         }
-                        if (!handoffPromoting) {
+                        if (!handoffPromoting && !liveStandbyPromoting) {
                             GStreamerBridge.setSurface(sessionId, activeSlot, holder.surface)
                         }
                     } catch (t: Throwable) {
@@ -949,6 +985,7 @@ class PlayerActivity : Activity() {
                     surfaceReady = false
                     cancelPendingHandoff(stopStandby = true)
                     cancelStandbyProbe(stopSlot = true)
+                    stopLiveStandby(stopSlot = true)
                     cancelDualReconnect(stopSlots = true)
                     cancelPendingTimers()
                     try {
@@ -995,6 +1032,7 @@ class PlayerActivity : Activity() {
         if (isClosing || isFinishing || isDestroyed) return
         cancelPendingHandoff(stopStandby = true)
         cancelStandbyProbe(stopSlot = true)
+        stopLiveStandby(stopSlot = true)
         cancelDualReconnect(stopSlots = true)
         launchStartElapsedMs = SystemClock.elapsedRealtime()
         prevStatsRendered = -1L
@@ -1035,11 +1073,15 @@ class PlayerActivity : Activity() {
 
     private fun triggerPipelineSwitch() {
         if (isClosing || isFinishing || isDestroyed) return
-        if (handoffPromoting || probePromoting) return
+        if (handoffPromoting || probePromoting || liveStandbyPromoting) return
         if (!hasDualPipelines()) return
 
         clearObsSwitchDebounce()
-        val currentTargetAlt = if (pendingHandoffSlot >= 0) pendingHandoffUsingAlt else usingAltPipeline
+        val currentTargetAlt = when {
+            pendingHandoffSlot >= 0 -> pendingHandoffUsingAlt
+            liveStandbySwapWhenReady -> liveStandbyIsAlt
+            else -> usingAltPipeline
+        }
         val nextAlt = !currentTargetAlt
         val nextPipeline = if (nextAlt) altPipeline else primaryPipeline
         setLowerThirdVisible(desiredLowerThirdForPipeline(nextAlt), persist = false)
@@ -1048,7 +1090,41 @@ class PlayerActivity : Activity() {
 
     private fun switchToPipeline(targetPipeline: String, targetIsAlt: Boolean) {
         if (isClosing || isFinishing || isDestroyed) return
-        if (handoffPromoting || probePromoting || targetPipeline.isEmpty()) return
+        if (handoffPromoting || probePromoting || liveStandbyPromoting || targetPipeline.isEmpty()) return
+
+        if (isAlwaysLiveMode() && hasVideoFrame && surfaceReady) {
+            cancelPendingHandoff(stopStandby = false)
+            cancelStandbyProbe(stopSlot = false)
+            cancelDualReconnect(stopSlots = true)
+            mainHandler.removeCallbacks(reconnectTickRunnable)
+            reconnectScheduled = false
+
+            if (targetIsAlt == usingAltPipeline) {
+                liveStandbySwapWhenReady = false
+                updateSwitchButtonUi()
+                setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
+                return
+            }
+
+            if (liveStandbySlot == 1 - activeSlot && liveStandbyIsAlt == targetIsAlt && liveStandbyOpGen != 0L) {
+                if (liveStandbyReady) {
+                    performLiveSurfaceSwap(targetIsAlt)
+                } else {
+                    liveStandbySwapWhenReady = true
+                    updateSwitchButtonUi()
+                }
+                return
+            }
+
+            stopLiveStandby(stopSlot = true)
+            if (startLiveStandbySlot()) {
+                liveStandbySwapWhenReady = true
+                updateSwitchButtonUi()
+                return
+            }
+        } else {
+            stopLiveStandby(stopSlot = true)
+        }
 
         mainHandler.removeCallbacks(handoffTimeoutRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
@@ -1264,7 +1340,7 @@ class PlayerActivity : Activity() {
 
     private fun updateSwitchButtonUi() {
         if (!::switchButton.isInitialized) return
-        val isSwitching = pendingHandoffSlot >= 0
+        val isSwitching = pendingHandoffSlot >= 0 || liveStandbySwapWhenReady
         switchButton.text = if (isSwitching) "Switching..." else "Switch"
         switchButton.background = createOverlayButtonBackground(resources.displayMetrics.density, isSwitching)
     }
@@ -1287,7 +1363,9 @@ class PlayerActivity : Activity() {
             refreshTrayUi(autoHideIfPlaying = true)
         }
         setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
-        if (isWsAutoEnabled()) {
+        if (isAlwaysLiveMode()) {
+            ensureLiveStandbyStarted(immediate = true)
+        } else if (isWsAutoEnabled()) {
             ensurePreferredProbeActive(immediate = false)
         }
     }
@@ -1348,8 +1426,20 @@ class PlayerActivity : Activity() {
         val fallbackAlreadyFailed = if (fallbackIsAlt) failedAltDuringOutage else failedPrimaryDuringOutage
 
         if (!fallbackAlreadyFailed) {
+            if (isAlwaysLiveMode() &&
+                liveStandbySlot == 1 - activeSlot &&
+                liveStandbyIsAlt == fallbackIsAlt &&
+                liveStandbyReady &&
+                !liveStandbyPromoting &&
+                !handoffPromoting &&
+                surfaceReady
+            ) {
+                promoteLiveStandbyAfterActiveFailure(reason)
+                return
+            }
             cancelPendingHandoff(stopStandby = true)
             cancelStandbyProbe(stopSlot = true)
+            stopLiveStandby(stopSlot = true)
             val fallbackPipeline = if (fallbackIsAlt) altPipeline else primaryPipeline
             appendLogLine(
                 "[FAILOVER] ${if (failedIsAlt) "OBS Fallback" else "Main"} failed ($reason) -> switching to ${if (fallbackIsAlt) "OBS Fallback" else "Main"}"
@@ -1372,6 +1462,7 @@ class PlayerActivity : Activity() {
 
         cancelPendingHandoff(stopStandby = true)
         cancelStandbyProbe(stopSlot = true)
+        stopLiveStandby(stopSlot = true)
         reconnectScheduled = true
         currentState = "RECONNECTING"
         lastErrorShort = reason.replace("\r", " ").replace("\n", " ").trim()
@@ -1525,6 +1616,355 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun isAlwaysLiveMode(): Boolean {
+        return playerSettings.keepBothPipelinesLive && hasDualPipelines()
+    }
+
+    private fun ensureLiveStandbyStarted(immediate: Boolean = false) {
+        if (isClosing || isFinishing || isDestroyed) return
+        if (!isAlwaysLiveMode() || !hasVideoFrame || !surfaceReady) {
+            stopLiveStandby(stopSlot = true)
+            return
+        }
+        if (dualReconnectActive || pendingHandoffSlot >= 0 || probeActiveSlot >= 0 || handoffPromoting || liveStandbyPromoting) {
+            return
+        }
+        val wantStandbyAlt = !usingAltPipeline
+        if (liveStandbySlot == 1 - activeSlot && liveStandbyIsAlt == wantStandbyAlt && liveStandbyOpGen != 0L) {
+            return
+        }
+        if (liveStandbySlot >= 0) {
+            stopLiveStandby(stopSlot = true)
+        }
+        if (liveStandbyWaitScheduled && !immediate) {
+            return
+        }
+        liveStandbyWaitScheduled = true
+        mainHandler.removeCallbacks(liveStandbyStartRunnable)
+        val delay = if (immediate) 150L else liveStandbyRetryDelayMs
+        mainHandler.postDelayed(liveStandbyStartRunnable, delay)
+    }
+
+    private fun startLiveStandbySlot(): Boolean {
+        if (isClosing || isFinishing || isDestroyed) return false
+        if (!isAlwaysLiveMode() || !hasVideoFrame || !surfaceReady) return false
+        if (dualReconnectActive || pendingHandoffSlot >= 0 || probeActiveSlot >= 0 || handoffPromoting || liveStandbyPromoting) {
+            return false
+        }
+        if (liveStandbySlot >= 0) return false
+
+        val sSlot = 1 - activeSlot
+        val targetAlt = !usingAltPipeline
+        val targetPipeline = if (targetAlt) altPipeline else primaryPipeline
+        if (targetPipeline.isEmpty()) return false
+
+        val dummyHolder = createDummyPreRollSurface()
+        if (dummyHolder == null || !dummyHolder.surface.isValid) {
+            dummyHolder?.release()
+            scheduleNextLiveStandbyRetry()
+            return false
+        }
+
+        liveStandbyDummy = dummyHolder
+        liveStandbySlot = sSlot
+        liveStandbyIsAlt = targetAlt
+        liveStandbyReady = false
+        liveStandbyPromoting = false
+        liveStandbySwapWhenReady = false
+
+        appendLogLine(
+            "[LIVE-STANDBY] Keeping ${if (targetAlt) "OBS Fallback" else "Main"} live on slot $sSlot"
+        )
+
+        val opGen = GStreamerBridge.startPipeline(
+            sessionId,
+            sSlot,
+            this,
+            targetPipeline,
+            surfaceOverride = dummyHolder.surface
+        ) { gen, err ->
+            if (err != null) {
+                mainHandler.post {
+                    if (!liveStandbyPromoting && liveStandbySlot == sSlot && liveStandbyOpGen == gen) {
+                        onLiveStandbyFailed(sSlot, gen, err)
+                    }
+                }
+            }
+        }
+        liveStandbyOpGen = opGen
+        return true
+    }
+
+    private fun onLiveStandbyFirstFrame(slot: Int, gen: Long) {
+        if (isClosing || isFinishing || isDestroyed) return
+        if (liveStandbyPromoting || slot != liveStandbySlot || gen != liveStandbyOpGen) return
+
+        liveStandbyReady = true
+        liveStandbyRetryDelayMs = PROBE_INITIAL_INTERVAL_MS
+        if (liveStandbyIsAlt) {
+            failedAltDuringOutage = false
+        } else {
+            failedPrimaryDuringOutage = false
+        }
+        appendLogLine("[LIVE-STANDBY] ${if (liveStandbyIsAlt) "OBS Fallback" else "Main"} ready on slot $slot")
+
+        if (liveStandbySwapWhenReady) {
+            liveStandbySwapWhenReady = false
+            updateSwitchButtonUi()
+            if (isWsAutoEnabled() && preferredIsAlt() != liveStandbyIsAlt) {
+                appendLogLine("[SWITCH] OBS changed back before standby 1st frame -> keeping current stream live")
+                applyAutoPreference(bypassDebounce = true)
+            } else {
+                performLiveSurfaceSwap(liveStandbyIsAlt)
+            }
+            return
+        }
+
+        if (isWsAutoEnabled() && preferredIsAlt() == liveStandbyIsAlt) {
+            applyAutoPreference(bypassDebounce = true)
+        }
+    }
+
+    private fun onLiveStandbyFailed(slot: Int, gen: Long, reason: String) {
+        if (liveStandbyPromoting || slot != liveStandbySlot || gen != liveStandbyOpGen) return
+        val wasWantedOnSurface = liveStandbySwapWhenReady
+        val failedAlt = liveStandbyIsAlt
+        stopLiveStandby(stopSlot = true)
+        updateSwitchButtonUi()
+
+        if (failedAlt) {
+            failedAltDuringOutage = true
+        } else {
+            failedPrimaryDuringOutage = true
+        }
+
+        if (wasWantedOnSurface) {
+            setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
+            if (!isWsAutoEnabled()) {
+                val targetPipeline = if (failedAlt) altPipeline else primaryPipeline
+                appendLogLine("[SWITCH] Standby failed ($reason) -> switching directly to ${if (failedAlt) "OBS Fallback" else "Main"}")
+                usingAltPipeline = failedAlt
+                pipeline = targetPipeline
+                hasVideoFrame = false
+                updateSwitchButtonUi()
+                setLowerThirdVisible(desiredLowerThirdForPipeline(failedAlt), persist = false)
+                launchPipeline(isRetry = false)
+                return
+            }
+        }
+
+        val delay = liveStandbyRetryDelayMs
+        liveStandbyRetryDelayMs = (liveStandbyRetryDelayMs * 2L).coerceAtMost(PROBE_MAX_INTERVAL_MS)
+        appendLogLine("[LIVE-STANDBY] ${if (failedAlt) "OBS Fallback" else "Main"} failed ($reason); retrying in ${delay / 1000}s")
+        scheduleNextLiveStandbyRetry(delay)
+    }
+
+    private fun scheduleNextLiveStandbyRetry(delayMs: Long = liveStandbyRetryDelayMs) {
+        if (isClosing || isFinishing || isDestroyed) return
+        if (!isAlwaysLiveMode() || !hasVideoFrame || !surfaceReady) return
+        if (liveStandbyWaitScheduled || liveStandbySlot >= 0 || dualReconnectActive) return
+
+        liveStandbyWaitScheduled = true
+        mainHandler.removeCallbacks(liveStandbyStartRunnable)
+        mainHandler.postDelayed(liveStandbyStartRunnable, delayMs)
+    }
+
+    private fun performLiveSurfaceSwap(targetIsAlt: Boolean) {
+        if (isClosing || isFinishing || isDestroyed) return
+        if (liveStandbyPromoting || handoffPromoting || probePromoting) return
+        if (liveStandbySlot != 1 - activeSlot || liveStandbyIsAlt != targetIsAlt || !liveStandbyReady) return
+
+        val realSurface = if (surfaceReady && ::surfaceView.isInitialized) surfaceView.holder.surface else null
+        if (realSurface == null || !realSurface.isValid) return
+
+        val oldDummy = createDummyPreRollSurface()
+        if (oldDummy == null || !oldDummy.surface.isValid) {
+            oldDummy?.release()
+            stopLiveStandby(stopSlot = true)
+            fallbackLiveSwapToBreakBeforeMake(targetIsAlt, "dummy surface unavailable")
+            return
+        }
+
+        val oldSlot = activeSlot
+        val oldGen = activeOpGen
+        val oldIsAlt = usingAltPipeline
+        val newSlot = liveStandbySlot
+        val newGen = liveStandbyOpGen
+        val targetPipeline = if (targetIsAlt) altPipeline else primaryPipeline
+        val startMs = SystemClock.elapsedRealtime()
+        val oldDummyFromNewSlot = liveStandbyDummy
+
+        liveStandbyPromoting = true
+        liveStandbySwapWhenReady = false
+        liveStandbyDummy = null
+
+        GStreamerBridge.swapLiveSurfaces(
+            sessionId = sessionId,
+            oldSlot = oldSlot,
+            oldExpectedGen = oldGen,
+            oldDummySurface = oldDummy.surface,
+            newSlot = newSlot,
+            newExpectedGen = newGen,
+            realSurface = realSurface
+        ) { ok ->
+            mainHandler.post {
+                oldDummyFromNewSlot?.release()
+                liveStandbyPromoting = false
+                if (isClosing || isFinishing || isDestroyed) {
+                    oldDummy.release()
+                    return@post
+                }
+                if (activeSlot != oldSlot || activeOpGen != oldGen) {
+                    oldDummy.release()
+                    return@post
+                }
+
+                if (ok) {
+                    val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                    activeSlot = newSlot
+                    activeOpGen = newGen
+                    usingAltPipeline = targetIsAlt
+                    pipeline = targetPipeline
+
+                    liveStandbySlot = oldSlot
+                    liveStandbyOpGen = oldGen
+                    liveStandbyIsAlt = oldIsAlt
+                    liveStandbyDummy = oldDummy
+                    liveStandbyReady = true
+
+                    if (targetIsAlt) {
+                        failedAltDuringOutage = false
+                    } else {
+                        failedPrimaryDuringOutage = false
+                    }
+
+                    launchStartElapsedMs = startMs
+                    prevStatsRendered = -1L
+                    prevStatsSampleMs = 0L
+                    hasVideoFrame = true
+                    currentState = "PLAYING"
+                    statusTitle = "PLAYING"
+                    statusColor = Color.parseColor("#FF69F0AE")
+                    lastErrorShort = null
+
+                    appendLogLine("[SWITCH] Live surface swap slot $oldSlot -> $newSlot in ${elapsedMs}ms")
+                    setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
+                    updateSwitchButtonUi()
+                    refreshTrayUi(autoHideIfPlaying = true)
+                    if (!isAlwaysLiveMode()) {
+                        stopLiveStandby(stopSlot = true)
+                    } else if (isWsAutoEnabled() && preferredIsAlt() != usingAltPipeline) {
+                        applyAutoPreference()
+                    }
+                } else {
+                    oldDummy.release()
+                    stopLiveStandby(stopSlot = true)
+                    fallbackLiveSwapToBreakBeforeMake(targetIsAlt, "live surface swap failed")
+                }
+            }
+        }
+    }
+
+    private fun promoteLiveStandbyAfterActiveFailure(reason: String) {
+        if (isClosing || isFinishing || isDestroyed) return
+        if (liveStandbyPromoting || liveStandbySlot != 1 - activeSlot || !liveStandbyReady) return
+
+        val realSurface = if (surfaceReady && ::surfaceView.isInitialized) surfaceView.holder.surface else null
+        if (realSurface == null || !realSurface.isValid) {
+            startDualReconnect(reason)
+            return
+        }
+
+        val oldSlot = activeSlot
+        val oldGen = activeOpGen
+        val newSlot = liveStandbySlot
+        val newGen = liveStandbyOpGen
+        val targetIsAlt = liveStandbyIsAlt
+        val targetPipeline = if (targetIsAlt) altPipeline else primaryPipeline
+        val dummyToRelease = liveStandbyDummy
+        liveStandbyDummy = null
+        liveStandbyPromoting = true
+        liveStandbySwapWhenReady = false
+
+        GStreamerBridge.completeHandoff(sessionId, oldSlot, newSlot, newGen, realSurface) { ok ->
+            mainHandler.post {
+                dummyToRelease?.release()
+                liveStandbyPromoting = false
+                if (isClosing || isFinishing || isDestroyed) return@post
+                if (activeSlot != oldSlot || activeOpGen != oldGen) return@post
+
+                liveStandbySlot = -1
+                liveStandbyOpGen = 0L
+                liveStandbyReady = false
+
+                if (ok) {
+                    activeSlot = newSlot
+                    activeOpGen = newGen
+                    usingAltPipeline = targetIsAlt
+                    pipeline = targetPipeline
+                    if (targetIsAlt) {
+                        failedAltDuringOutage = false
+                    } else {
+                        failedPrimaryDuringOutage = false
+                    }
+                    hasVideoFrame = true
+                    currentState = "PLAYING"
+                    statusTitle = "PLAYING"
+                    statusColor = Color.parseColor("#FF69F0AE")
+                    lastErrorShort = reason.replace("\r", " ").replace("\n", " ").trim()
+                    appendLogLine(
+                        "[FAILOVER] ${if (!targetIsAlt) "OBS Fallback" else "Main"} failed ($reason) -> swapped to live ${if (targetIsAlt) "OBS Fallback" else "Main"}"
+                    )
+                    setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
+                    updateSwitchButtonUi()
+                    refreshTrayUi(autoHideIfPlaying = true)
+                    ensureLiveStandbyStarted(immediate = false)
+                } else {
+                    hasVideoFrame = false
+                    usingAltPipeline = targetIsAlt
+                    pipeline = targetPipeline
+                    launchPipeline(isRetry = false)
+                }
+            }
+        }
+    }
+
+    private fun fallbackLiveSwapToBreakBeforeMake(targetIsAlt: Boolean, reason: String) {
+        if (isClosing || isFinishing || isDestroyed) return
+        val targetPipeline = if (targetIsAlt) altPipeline else primaryPipeline
+        appendLogLine("[SWITCH] $reason -> Break-Before-Make")
+        usingAltPipeline = targetIsAlt
+        pipeline = targetPipeline
+        hasVideoFrame = false
+        updateSwitchButtonUi()
+        setLowerThirdVisible(desiredLowerThirdForPipeline(targetIsAlt), persist = false)
+        launchPipeline(isRetry = false)
+    }
+
+    private fun stopLiveStandby(stopSlot: Boolean) {
+        mainHandler.removeCallbacks(liveStandbyStartRunnable)
+        liveStandbyWaitScheduled = false
+        liveStandbySwapWhenReady = false
+        val slotToStop = liveStandbySlot
+        val dummyToRelease = liveStandbyDummy
+        liveStandbySlot = -1
+        liveStandbyOpGen = 0L
+        liveStandbyReady = false
+        liveStandbyPromoting = false
+        liveStandbyDummy = null
+        if (stopSlot && slotToStop >= 0) {
+            try {
+                GStreamerBridge.stopPipeline(sessionId, slotToStop, clearSurface = true) {
+                    dummyToRelease?.release()
+                }
+            } catch (_: Throwable) {
+                dummyToRelease?.release()
+            }
+        } else {
+            dummyToRelease?.release()
+        }
+    }
+
     private fun applyAutoPreference(bypassDebounce: Boolean = false) {
         if (isClosing || isFinishing || isDestroyed || !isWsAutoEnabled()) return
 
@@ -1538,20 +1978,28 @@ class PlayerActivity : Activity() {
             return
         }
 
-        if (pendingHandoffSlot >= 0 || handoffPromoting) {
-            // Keep standby pre-roll undisturbed until 1st frame / handoff completion;
+        if (pendingHandoffSlot >= 0 || handoffPromoting || liveStandbyPromoting || liveStandbySwapWhenReady) {
+            // Keep standby pre-roll / live surface swap undisturbed until 1st frame / handoff completion;
             // recheck will happen immediately once that finishes.
-            if (!handoffPromoting && usingAltPipeline == wantAlt && lowerThirdEnabled != wantLt) {
+            if (!handoffPromoting && !liveStandbyPromoting && usingAltPipeline == wantAlt && lowerThirdEnabled != wantLt) {
                 setLowerThirdVisible(wantLt, persist = false)
             }
             return
         }
 
         if (usingAltPipeline != wantAlt) {
+            val standbyAlreadyReady = isAlwaysLiveMode() &&
+                liveStandbySlot == 1 - activeSlot &&
+                liveStandbyIsAlt == wantAlt &&
+                liveStandbyReady
             val preferredMarkedFailed = if (wantAlt) failedAltDuringOutage else failedPrimaryDuringOutage
-            if (preferredMarkedFailed && hasVideoFrame) {
+            if (!standbyAlreadyReady && preferredMarkedFailed && hasVideoFrame) {
                 clearObsSwitchDebounce()
-                ensurePreferredProbeActive(immediate = true)
+                if (isAlwaysLiveMode()) {
+                    ensureLiveStandbyStarted(immediate = true)
+                } else {
+                    ensurePreferredProbeActive(immediate = true)
+                }
             } else if (surfaceReady) {
                 val nowMs = SystemClock.elapsedRealtime()
                 pruneOldObsSwitchTimestamps(nowMs)
@@ -1576,7 +2024,7 @@ class PlayerActivity : Activity() {
 
         // Already playing the preferred pipeline: cancel any pending debounce/probe & sync LT immediately
         clearObsSwitchDebounce()
-        cancelStandbyProbe(stopSlot = true)
+        cancelStandbyProbe(stopSlot = !isAlwaysLiveMode())
         if (lowerThirdEnabled != wantLt) {
             setLowerThirdVisible(wantLt, persist = false)
         }
@@ -1584,6 +2032,11 @@ class PlayerActivity : Activity() {
 
     private fun ensurePreferredProbeActive(immediate: Boolean = false) {
         if (isClosing || isFinishing || isDestroyed) return
+        if (isAlwaysLiveMode()) {
+            cancelStandbyProbe(stopSlot = false)
+            ensureLiveStandbyStarted(immediate = immediate)
+            return
+        }
         if (!isWsAutoEnabled() || !hasVideoFrame || !surfaceReady) {
             cancelStandbyProbe(stopSlot = true)
             return
@@ -1604,6 +2057,7 @@ class PlayerActivity : Activity() {
 
     private fun executeStandbyProbe() {
         if (isClosing || isFinishing || isDestroyed) return
+        if (isAlwaysLiveMode()) return
         if (!isWsAutoEnabled() || !hasVideoFrame || !surfaceReady) return
         if (pendingHandoffSlot >= 0 || dualReconnectActive || probeActiveSlot >= 0) return
 
@@ -1754,6 +2208,7 @@ class PlayerActivity : Activity() {
         if (isClosing || isFinishing || isDestroyed) return
         cancelPendingHandoff(stopStandby = true)
         cancelStandbyProbe(stopSlot = true)
+        stopLiveStandby(stopSlot = true)
         mainHandler.removeCallbacks(hideOverlayRunnable)
         mainHandler.removeCallbacks(stablePlayingRunnable)
         mainHandler.removeCallbacks(reconnectTickRunnable)
@@ -1910,12 +2365,14 @@ class PlayerActivity : Activity() {
                     appendLogLine(
                         "[DUAL-RECONNECT] Connected to ${if (winIsAlt) "OBS Fallback" else "Main"} (slot $winSlot)"
                     )
-                    if (isWsAutoEnabled()) {
-                        setLowerThirdVisible(desiredLowerThirdForPipeline(winIsAlt), persist = false)
-                    }
+                    setLowerThirdVisible(desiredLowerThirdForPipeline(winIsAlt), persist = false)
                     updateSwitchButtonUi()
                     refreshTrayUi(autoHideIfPlaying = true)
-                    ensurePreferredProbeActive(immediate = true)
+                    if (isAlwaysLiveMode()) {
+                        ensureLiveStandbyStarted(immediate = true)
+                    } else {
+                        ensurePreferredProbeActive(immediate = true)
+                    }
                 } else {
                     dualWinningSlot = -1
                     scheduleNextDualReconnectRound("surface handoff failed")
@@ -2053,6 +2510,8 @@ class PlayerActivity : Activity() {
                 applyLowerThirdLayout(heightPct, scalePct)
             },
             onSaved = { updated ->
+                val prevAlwaysLive = isAlwaysLiveMode()
+                val prevAltPipeline = altPipeline
                 commonObsSettings = PlayerSettingsStore.loadCommonObs(this)
                 playerSettings = updated
                 previewLtHeightPercent = updated.lowerThirdHeightPercent
@@ -2070,9 +2529,20 @@ class PlayerActivity : Activity() {
                 }
                 if (!hasDualPipelines()) {
                     cancelStandbyProbe(stopSlot = true)
+                    stopLiveStandby(stopSlot = true)
                     cancelDualReconnect(stopSlots = true)
                     if (usingAltPipeline || (pendingHandoffSlot >= 0 && pendingHandoffUsingAlt)) {
                         switchToPipeline(primaryPipeline, false)
+                    }
+                } else if (!isAlwaysLiveMode()) {
+                    stopLiveStandby(stopSlot = true)
+                } else {
+                    if (!prevAlwaysLive || prevAltPipeline != altPipeline) {
+                        cancelStandbyProbe(stopSlot = true)
+                        stopLiveStandby(stopSlot = true)
+                    }
+                    if (hasVideoFrame && surfaceReady) {
+                        ensureLiveStandbyStarted(immediate = true)
                     }
                 }
                 applyLowerThirdLayout(updated.lowerThirdHeightPercent, updated.lowerThirdScalePercent)
@@ -2090,7 +2560,7 @@ class PlayerActivity : Activity() {
                     setLowerThirdVisible(desiredLowerThirdForPipeline(usingAltPipeline), persist = false)
                 }
                 appendLogLine(
-                    "[SETTINGS] Slot ${launcherSlotIndex + 1}: LT height=${updated.lowerThirdHeightPercent}% scale=${updated.lowerThirdScalePercent}% | WS=${if (updated.obsWsEnabled) "ON(${updated.obsMonitorMode})" else "OFF"}"
+                    "[SETTINGS] Slot ${launcherSlotIndex + 1}: LT height=${updated.lowerThirdHeightPercent}% scale=${updated.lowerThirdScalePercent}% | WS=${if (updated.obsWsEnabled) "ON(${updated.obsMonitorMode})" else "OFF"} | LiveDual=${updated.keepBothPipelinesLive}"
                 )
                 restartObsMonitor()
             },
@@ -2662,6 +3132,8 @@ class PlayerActivity : Activity() {
         clearObsSwitchDebounce()
         mainHandler.removeCallbacks(probeStartRunnable)
         mainHandler.removeCallbacks(probeTimeoutRunnable)
+        mainHandler.removeCallbacks(liveStandbyStartRunnable)
+        liveStandbyWaitScheduled = false
         mainHandler.removeCallbacks(dualTimeoutRunnable)
     }
 
@@ -2712,6 +3184,13 @@ class PlayerActivity : Activity() {
         probeActiveSlot = -1
         probeOpGen = 0L
         probePromoting = false
+        val standbyDummyToRelease = liveStandbyDummy
+        liveStandbyDummy = null
+        liveStandbySlot = -1
+        liveStandbyOpGen = 0L
+        liveStandbyReady = false
+        liveStandbyPromoting = false
+        liveStandbySwapWhenReady = false
         dualReconnectActive = false
         val dualDummy0 = dualDummies[0]
         val dualDummy1 = dualDummies[1]
@@ -2729,6 +3208,7 @@ class PlayerActivity : Activity() {
             GStreamerBridge.stopAndDetachSession(sessionId) {
                 dummyToRelease?.release()
                 probeDummyToRelease?.release()
+                standbyDummyToRelease?.release()
                 dualDummy0?.release()
                 dualDummy1?.release()
                 try {
@@ -2739,6 +3219,7 @@ class PlayerActivity : Activity() {
         } catch (_: Throwable) {
             dummyToRelease?.release()
             probeDummyToRelease?.release()
+            standbyDummyToRelease?.release()
             dualDummy0?.release()
             dualDummy1?.release()
             try {

@@ -24,6 +24,14 @@ object GStreamerBridge {
         newExpectedGen: Long,
         realSurface: Surface
     ): Boolean
+    private external fun nativeSwapLiveSurfaces(
+        oldSlot: Int,
+        oldExpectedGen: Long,
+        oldDummySurface: Surface?,
+        newSlot: Int,
+        newExpectedGen: Long,
+        realSurface: Surface
+    ): Boolean
     private external fun nativeGetLiveStatsForSlot(slot: Int): String?
 
     // Separate cached pool so a blocked network start (e.g., unreachable tcpclientsrc) never wedges stop/switch
@@ -307,6 +315,54 @@ object GStreamerBridge {
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "nativeCompleteHandoff($safeOld -> $safeNew) failed", t)
+                ok = false
+            }
+            onDone(ok)
+        }
+    }
+
+    fun swapLiveSurfaces(
+        sessionId: Long,
+        oldSlot: Int,
+        oldExpectedGen: Long,
+        oldDummySurface: Surface?,
+        newSlot: Int,
+        newExpectedGen: Long,
+        realSurface: Surface,
+        onDone: (Boolean) -> Unit
+    ) {
+        if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized || !realSurface.isValid) {
+            onDone(false)
+            return
+        }
+        val safeOld = sanitizeSlot(oldSlot)
+        val safeNew = sanitizeSlot(newSlot)
+        if (safeOld == safeNew) {
+            onDone(false)
+            return
+        }
+        synchronized(cachedSurfaces) {
+            cachedSurfaces[safeOld] = oldDummySurface
+            cachedSurfaces[safeNew] = realSurface
+        }
+        workerPool.execute {
+            var ok = false
+            try {
+                if (isSessionActive(sessionId) &&
+                    (slotOpGens[safeNew].get() and GEN_MASK) == (newExpectedGen and GEN_MASK) &&
+                    realSurface.isValid
+                ) {
+                    ok = nativeSwapLiveSurfaces(
+                        safeOld,
+                        oldExpectedGen and GEN_MASK,
+                        oldDummySurface,
+                        safeNew,
+                        newExpectedGen and GEN_MASK,
+                        realSurface
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "nativeSwapLiveSurfaces($safeOld -> $safeNew) failed", t)
                 ok = false
             }
             onDone(ok)
