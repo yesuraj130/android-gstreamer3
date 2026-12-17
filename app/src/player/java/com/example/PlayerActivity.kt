@@ -55,6 +55,8 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -79,6 +81,8 @@ class PlayerActivity : Activity() {
         private const val MAX_LOG_LINES = 400
         private const val TRAY_ANIM_MS = 220L
         private const val LIVE_STATS_INTERVAL_MS = 1_000L
+        private const val LIVE_SWAP_DETACH_EVENT_TIMEOUT_MS = 150L
+        private const val DUMMY_RELEASE_DELAY_MS = 350L
         private const val MAX_WEBVIEW_TEXTURE_PX = 4096f
     }
 
@@ -102,15 +106,31 @@ class PlayerActivity : Activity() {
     ) {
         @Volatile
         private var released = false
+        private val firstFrameLatch = CountDownLatch(1)
+
+        fun notifyFrameAvailable() {
+            firstFrameLatch.countDown()
+        }
+
+        fun awaitNextFrame(timeoutMs: Long): Boolean {
+            if (released) return false
+            return try {
+                firstFrameLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                false
+            }
+        }
 
         fun release() {
             if (released) return
             released = true
+            firstFrameLatch.countDown()
             try {
                 if (reader != null) {
                     reader.setOnImageAvailableListener(null, null)
                     reader.close()
                 } else {
+                    surfaceTexture?.setOnFrameAvailableListener(null)
                     surface.release()
                     surfaceTexture?.release()
                 }
@@ -188,6 +208,7 @@ class PlayerActivity : Activity() {
     private var liveStandbyDummy: DummySurfaceHolder? = null
     private var liveStandbyWaitScheduled = false
     private var liveStandbyRetryDelayMs = PROBE_INITIAL_INTERVAL_MS
+    private val delayedDummyReleases = mutableListOf<DummySurfaceHolder>()
 
     private var dualReconnectActive = false
     private var dualCountdownScheduled = false
@@ -1010,22 +1031,42 @@ class PlayerActivity : Activity() {
         return try {
             val drainHandler = ensureDummyDrainHandler()
             val reader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 3)
+            val holder = DummySurfaceHolder(reader = reader, surfaceTexture = null, surface = reader.surface)
             reader.setOnImageAvailableListener({ r ->
                 try {
                     r.acquireLatestImage()?.close()
                 } catch (_: Throwable) {
                 }
+                holder.notifyFrameAvailable()
             }, drainHandler)
-            DummySurfaceHolder(reader = reader, surfaceTexture = null, surface = reader.surface)
+            holder
         } catch (_: Throwable) {
             try {
+                val drainHandler = ensureDummyDrainHandler()
                 val st = SurfaceTexture(0)
                 st.setDefaultBufferSize(64, 64)
-                DummySurfaceHolder(reader = null, surfaceTexture = st, surface = Surface(st))
+                val holder = DummySurfaceHolder(reader = null, surfaceTexture = st, surface = Surface(st))
+                st.setOnFrameAvailableListener({
+                    holder.notifyFrameAvailable()
+                }, drainHandler)
+                holder
             } catch (_: Throwable) {
                 null
             }
         }
+    }
+
+    private fun scheduleDelayedDummyRelease(holder: DummySurfaceHolder?) {
+        if (holder == null) return
+        synchronized(delayedDummyReleases) {
+            delayedDummyReleases.add(holder)
+        }
+        mainHandler.postDelayed({
+            synchronized(delayedDummyReleases) {
+                delayedDummyReleases.remove(holder)
+            }
+            holder.release()
+        }, DUMMY_RELEASE_DELAY_MS)
     }
 
     private fun launchPipeline(isRetry: Boolean) {
@@ -1803,12 +1844,13 @@ class PlayerActivity : Activity() {
             oldSlot = oldSlot,
             oldExpectedGen = oldGen,
             oldDummySurface = oldDummy.surface,
+            awaitOldDetachedFrame = { oldDummy.awaitNextFrame(LIVE_SWAP_DETACH_EVENT_TIMEOUT_MS) },
             newSlot = newSlot,
             newExpectedGen = newGen,
             realSurface = realSurface
         ) { ok ->
             mainHandler.post {
-                oldDummyFromNewSlot?.release()
+                scheduleDelayedDummyRelease(oldDummyFromNewSlot)
                 liveStandbyPromoting = false
                 if (isClosing || isFinishing || isDestroyed) {
                     oldDummy.release()
@@ -3192,6 +3234,11 @@ class PlayerActivity : Activity() {
         liveStandbyPromoting = false
         liveStandbySwapWhenReady = false
         dualReconnectActive = false
+        val pendingDelayedDummies = synchronized(delayedDummyReleases) {
+            val copy = delayedDummyReleases.toList()
+            delayedDummyReleases.clear()
+            copy
+        }
         val dualDummy0 = dualDummies[0]
         val dualDummy1 = dualDummies[1]
         dualDummies[0] = null
@@ -3209,6 +3256,7 @@ class PlayerActivity : Activity() {
                 dummyToRelease?.release()
                 probeDummyToRelease?.release()
                 standbyDummyToRelease?.release()
+                pendingDelayedDummies.forEach { it.release() }
                 dualDummy0?.release()
                 dualDummy1?.release()
                 try {
@@ -3220,6 +3268,7 @@ class PlayerActivity : Activity() {
             dummyToRelease?.release()
             probeDummyToRelease?.release()
             standbyDummyToRelease?.release()
+            pendingDelayedDummies.forEach { it.release() }
             dualDummy0?.release()
             dualDummy1?.release()
             try {

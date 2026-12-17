@@ -24,13 +24,11 @@ object GStreamerBridge {
         newExpectedGen: Long,
         realSurface: Surface
     ): Boolean
-    private external fun nativeSwapLiveSurfaces(
-        oldSlot: Int,
-        oldExpectedGen: Long,
-        oldDummySurface: Surface?,
-        newSlot: Int,
-        newExpectedGen: Long,
-        realSurface: Surface
+    private external fun nativeBindSlotSurface(
+        slot: Int,
+        expectedGen: Long,
+        surface: Surface,
+        expose: Boolean
     ): Boolean
     private external fun nativeGetLiveStatsForSlot(slot: Int): String?
 
@@ -325,13 +323,16 @@ object GStreamerBridge {
         sessionId: Long,
         oldSlot: Int,
         oldExpectedGen: Long,
-        oldDummySurface: Surface?,
+        oldDummySurface: Surface,
+        awaitOldDetachedFrame: () -> Boolean,
         newSlot: Int,
         newExpectedGen: Long,
         realSurface: Surface,
         onDone: (Boolean) -> Unit
     ) {
-        if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized || !realSurface.isValid) {
+        if (!isSessionActive(sessionId) || !nativeLoaded || !gstInitialized ||
+            !oldDummySurface.isValid || !realSurface.isValid
+        ) {
             onDone(false)
             return
         }
@@ -341,28 +342,52 @@ object GStreamerBridge {
             onDone(false)
             return
         }
-        synchronized(cachedSurfaces) {
-            cachedSurfaces[safeOld] = oldDummySurface
-            cachedSurfaces[safeNew] = realSurface
-        }
         workerPool.execute {
             var ok = false
             try {
                 if (isSessionActive(sessionId) &&
                     (slotOpGens[safeNew].get() and GEN_MASK) == (newExpectedGen and GEN_MASK) &&
+                    oldDummySurface.isValid &&
                     realSurface.isValid
                 ) {
-                    ok = nativeSwapLiveSurfaces(
+                    val parkedOld = nativeBindSlotSurface(
                         safeOld,
                         oldExpectedGen and GEN_MASK,
                         oldDummySurface,
-                        safeNew,
-                        newExpectedGen and GEN_MASK,
-                        realSurface
+                        false
                     )
+                    if (parkedOld) {
+                        synchronized(cachedSurfaces) {
+                            cachedSurfaces[safeOld] = oldDummySurface
+                        }
+                        // Wait on ImageReader.onImageAvailable so old_slot's GL thread finishes disconnecting from SurfaceView
+                        awaitOldDetachedFrame()
+                    } else {
+                        nativeClearSurfaceForSlot(safeOld)
+                        synchronized(cachedSurfaces) {
+                            cachedSurfaces[safeOld] = null
+                        }
+                    }
+
+                    if (isSessionActive(sessionId) &&
+                        (slotOpGens[safeNew].get() and GEN_MASK) == (newExpectedGen and GEN_MASK) &&
+                        realSurface.isValid
+                    ) {
+                        ok = nativeBindSlotSurface(
+                            safeNew,
+                            newExpectedGen and GEN_MASK,
+                            realSurface,
+                            true
+                        )
+                        if (ok) {
+                            synchronized(cachedSurfaces) {
+                                cachedSurfaces[safeNew] = realSurface
+                            }
+                        }
+                    }
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "nativeSwapLiveSurfaces($safeOld -> $safeNew) failed", t)
+                Log.e(TAG, "swapLiveSurfaces($safeOld -> $safeNew) failed", t)
                 ok = false
             }
             onDone(ok)

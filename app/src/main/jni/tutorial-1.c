@@ -1376,102 +1376,63 @@ Java_com_example_gstreamer_GStreamerBridge_nativeCompleteHandoff(
 }
 
 /*
- * Always-live dual-slot surface swap:
- * 1. Validate new_slot is active at new_expected_gen and obtain ANativeWindow for real_surface.
- * 2. Rebind old_slot's GstVideoOverlay off real_surface onto old_dummy_surface (releasing BufferQueue producer without stopping old_slot).
- * 3. Rebind new_slot's GstVideoOverlay onto real_surface and trigger expose.
+ * Bind a single active slot's GstVideoOverlay to a Surface (dummy ImageReader or real SurfaceView),
+ * optionally triggering gst_video_overlay_expose(). Used sequentially by swapLiveSurfaces so the old
+ * slot finishes disconnecting from the real SurfaceView before the new slot attaches to it.
  */
 JNIEXPORT jboolean JNICALL
-Java_com_example_gstreamer_GStreamerBridge_nativeSwapLiveSurfaces(
+Java_com_example_gstreamer_GStreamerBridge_nativeBindSlotSurface(
     JNIEnv *env, jobject thiz,
-    jint old_slot_j, jlong old_expected_gen_j, jobject old_dummy_surface,
-    jint new_slot_j, jlong new_expected_gen_j, jobject real_surface) {
+    jint slot_j, jlong expected_gen_j, jobject surface, jboolean expose) {
 
-    int old_slot = sanitize_slot(old_slot_j);
-    int new_slot = sanitize_slot(new_slot_j);
-    uint32_t old_expected_gen = sanitize_gen((uint32_t)old_expected_gen_j);
-    uint32_t new_expected_gen = sanitize_gen((uint32_t)new_expected_gen_j);
-
-    if (old_slot == new_slot || real_surface == NULL) {
+    int slot = sanitize_slot(slot_j);
+    uint32_t expected_gen = sanitize_gen((uint32_t)expected_gen_j);
+    if (surface == NULL) {
         return JNI_FALSE;
     }
 
-    PlayerSlot *ns = &player_slots[new_slot];
-    pthread_mutex_lock(&ns->pipeline_mutex);
-    GstElement *new_pipe = (ns->current_pipeline != NULL && ns->active_pipeline_gen == new_expected_gen)
-        ? GST_ELEMENT(gst_object_ref(ns->current_pipeline))
+    PlayerSlot *s = &player_slots[slot];
+    pthread_mutex_lock(&s->pipeline_mutex);
+    GstElement *pipe = (s->current_pipeline != NULL &&
+        !s->active_start_in_progress &&
+        (expected_gen == 0 || s->active_pipeline_gen == expected_gen))
+        ? GST_ELEMENT(gst_object_ref(s->current_pipeline))
         : NULL;
-    pthread_mutex_unlock(&ns->pipeline_mutex);
-    if (new_pipe == NULL) {
+    pthread_mutex_unlock(&s->pipeline_mutex);
+    if (pipe == NULL) {
         return JNI_FALSE;
     }
 
-    ANativeWindow *new_win = ANativeWindow_fromSurface(env, real_surface);
+    ANativeWindow *new_win = ANativeWindow_fromSurface(env, surface);
     if (new_win == NULL) {
-        gst_object_unref(new_pipe);
+        gst_object_unref(pipe);
         return JNI_FALSE;
     }
 
-    PlayerSlot *os = &player_slots[old_slot];
-    pthread_mutex_lock(&os->pipeline_mutex);
-    GstElement *old_pipe = (os->current_pipeline != NULL &&
-        (old_expected_gen == 0 || os->active_pipeline_gen == old_expected_gen))
-        ? GST_ELEMENT(gst_object_ref(os->current_pipeline))
-        : NULL;
-    pthread_mutex_unlock(&os->pipeline_mutex);
-
-    ANativeWindow *old_dummy_win = (old_pipe != NULL && old_dummy_surface != NULL)
-        ? ANativeWindow_fromSurface(env, old_dummy_surface)
-        : NULL;
-
-    if (old_pipe != NULL && old_dummy_win != NULL) {
-        pthread_mutex_lock(&os->window_mutex);
-        if (os->current_native_window != NULL) {
-            ANativeWindow_release(os->current_native_window);
-        }
-        os->current_native_window = old_dummy_win;
-        ANativeWindow_acquire(old_dummy_win);
-        pthread_mutex_unlock(&os->window_mutex);
-
-        GstElement *old_overlay = gst_bin_get_by_interface(GST_BIN(old_pipe), GST_TYPE_VIDEO_OVERLAY);
-        if (old_overlay != NULL) {
-            LOGI("LiveSwap: parking slot %d onto dummy ANativeWindow %p", old_slot, old_dummy_win);
-            gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(old_overlay), (guintptr)old_dummy_win);
-            gst_object_unref(old_overlay);
-        }
-        ANativeWindow_release(old_dummy_win);
-    } else {
-        if (old_dummy_win != NULL) {
-            ANativeWindow_release(old_dummy_win);
-        }
-        clear_surface_for_slot_internal(old_slot);
+    pthread_mutex_lock(&s->window_mutex);
+    if (s->current_native_window != NULL) {
+        ANativeWindow_release(s->current_native_window);
     }
-    if (old_pipe != NULL) {
-        gst_object_unref(old_pipe);
-    }
-
-    pthread_mutex_lock(&ns->window_mutex);
-    if (ns->current_native_window != NULL) {
-        ANativeWindow_release(ns->current_native_window);
-    }
-    ns->current_native_window = new_win;
+    s->current_native_window = new_win;
     ANativeWindow_acquire(new_win);
-    pthread_mutex_unlock(&ns->window_mutex);
+    pthread_mutex_unlock(&s->window_mutex);
 
-    GstElement *new_overlay = gst_bin_get_by_interface(GST_BIN(new_pipe), GST_TYPE_VIDEO_OVERLAY);
+    GstElement *overlay = gst_bin_get_by_interface(GST_BIN(pipe), GST_TYPE_VIDEO_OVERLAY);
     gboolean rebound = FALSE;
-    if (new_overlay != NULL) {
-        LOGI("LiveSwap: binding real ANativeWindow %p to overlay[slot=%d]", new_win, new_slot);
-        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(new_overlay), (guintptr)new_win);
-        gst_video_overlay_expose(GST_VIDEO_OVERLAY(new_overlay));
-        gst_object_unref(new_overlay);
+    if (overlay != NULL) {
+        LOGI("BindSlotSurface[slot=%d]: binding ANativeWindow %p (expose=%d)", slot, new_win, (int)expose);
+        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(overlay), (guintptr)new_win);
+        if (expose) {
+            gst_video_overlay_expose(GST_VIDEO_OVERLAY(overlay));
+        }
+        gst_object_unref(overlay);
         rebound = TRUE;
     } else {
-        LOGW("LiveSwap: no GstVideoOverlay found in pipeline[slot=%d]", new_slot);
+        LOGW("BindSlotSurface[slot=%d]: no GstVideoOverlay found", slot);
     }
 
     ANativeWindow_release(new_win);
-    gst_object_unref(new_pipe);
+    gst_object_unref(pipe);
     return rebound ? JNI_TRUE : JNI_FALSE;
 }
 
