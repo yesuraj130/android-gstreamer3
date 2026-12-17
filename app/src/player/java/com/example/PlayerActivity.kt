@@ -233,7 +233,8 @@ class PlayerActivity : Activity() {
     private lateinit var latencyTimerView: TextView
 
     private val timerTimeZone = TimeZone.getDefault()
-    private val timerChars = CharArray(9)
+    private val timerChars = CharArray(29)
+    private var timerLineIndex = 0
     private var latencyTimerRunning = false
     private val latencyTimerFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -748,10 +749,14 @@ class PlayerActivity : Activity() {
 
             latencyTimerView = TextView(this).apply {
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 54f
+                textSize = 46f
+                setLines(3)
+                minLines = 3
+                maxLines = 3
+                setLineSpacing(4f * density, 1.0f)
                 setTextColor(Color.WHITE)
                 setBackgroundColor(Color.BLACK)
-                setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
+                setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
                 isFocusable = false
                 isClickable = false
                 visibility = if (commonObsSettings.showTimer) View.VISIBLE else View.GONE
@@ -3214,16 +3219,21 @@ class PlayerActivity : Activity() {
         val ms = (localMs % 1000L).toInt()
         val sec = (totalSec % 60L).toInt()
         val min = ((totalSec / 60L) % 60L).toInt()
-        timerChars[0] = ('0'.code + min / 10).toChar()
-        timerChars[1] = ('0'.code + min % 10).toChar()
-        timerChars[2] = ':'
-        timerChars[3] = ('0'.code + sec / 10).toChar()
-        timerChars[4] = ('0'.code + sec % 10).toChar()
-        timerChars[5] = '.'
-        timerChars[6] = ('0'.code + ms / 100).toChar()
-        timerChars[7] = ('0'.code + (ms / 10) % 10).toChar()
-        timerChars[8] = ('0'.code + ms % 10).toChar()
-        latencyTimerView.setText(timerChars, 0, 9)
+        timerChars.fill(' ')
+        timerChars[9] = '\n'
+        timerChars[19] = '\n'
+        val offset = timerLineIndex * 10
+        timerChars[offset] = ('0'.code + min / 10).toChar()
+        timerChars[offset + 1] = ('0'.code + min % 10).toChar()
+        timerChars[offset + 2] = ':'
+        timerChars[offset + 3] = ('0'.code + sec / 10).toChar()
+        timerChars[offset + 4] = ('0'.code + sec % 10).toChar()
+        timerChars[offset + 5] = '.'
+        timerChars[offset + 6] = ('0'.code + ms / 100).toChar()
+        timerChars[offset + 7] = ('0'.code + (ms / 10) % 10).toChar()
+        timerChars[offset + 8] = ('0'.code + ms % 10).toChar()
+        timerLineIndex = (timerLineIndex + 1) % 3
+        latencyTimerView.setText(timerChars, 0, timerChars.size)
     }
 
     private fun syncLatencyTimerLoop() {
