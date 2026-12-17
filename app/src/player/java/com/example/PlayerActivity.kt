@@ -23,6 +23,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -55,6 +56,7 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -228,6 +230,18 @@ class PlayerActivity : Activity() {
     private lateinit var liveStatsView: TextView
     private lateinit var logScrollView: ScrollView
     private lateinit var logTextView: TextView
+    private lateinit var latencyTimerView: TextView
+
+    private val timerTimeZone = TimeZone.getDefault()
+    private val timerChars = CharArray(9)
+    private var latencyTimerRunning = false
+    private val latencyTimerFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!latencyTimerRunning || isClosing || isFinishing || isDestroyed) return
+            updateLatencyTimerText()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     private var lowerThirdWebView: WebView? = null
     private var lowerThirdEnabled = false
@@ -732,9 +746,31 @@ class PlayerActivity : Activity() {
             trayContainer.addView(liveStatsView)
             trayContainer.addView(logScrollView)
 
+            latencyTimerView = TextView(this).apply {
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = 18f
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.BLACK)
+                setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
+                isFocusable = false
+                isClickable = false
+                visibility = if (commonObsSettings.showTimer) View.VISIBLE else View.GONE
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                ).apply {
+                    marginStart = (4 * density).toInt()
+                    topMargin = (4 * density).toInt()
+                }
+            }
+            updateLatencyTimerText()
+
             rootLayout.addView(surfaceView)
             rootLayout.addView(trayContainer)
+            rootLayout.addView(latencyTimerView)
             trayContainer.bringToFront()
+            latencyTimerView.bringToFront()
 
             rootLayout.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
                 if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
@@ -751,6 +787,9 @@ class PlayerActivity : Activity() {
                         baseHeaderPadH,
                         baseHeaderPadV
                     )
+                    val lp = latencyTimerView.layoutParams as FrameLayout.LayoutParams
+                    lp.topMargin = topCutoutInset + (4 * density).toInt()
+                    latencyTimerView.layoutParams = lp
                     insets
                 }
             }
@@ -3164,10 +3203,54 @@ class PlayerActivity : Activity() {
         super.onBackPressed()
     }
 
+    private fun updateLatencyTimerText() {
+        if (!::latencyTimerView.isInitialized) return
+        val nowMs = System.currentTimeMillis()
+        val localMs = (nowMs + timerTimeZone.getOffset(nowMs)).coerceAtLeast(0L)
+        val totalSec = localMs / 1000L
+        val ms = (localMs % 1000L).toInt()
+        val sec = (totalSec % 60L).toInt()
+        val min = ((totalSec / 60L) % 60L).toInt()
+        timerChars[0] = ('0'.code + min / 10).toChar()
+        timerChars[1] = ('0'.code + min % 10).toChar()
+        timerChars[2] = ':'
+        timerChars[3] = ('0'.code + sec / 10).toChar()
+        timerChars[4] = ('0'.code + sec % 10).toChar()
+        timerChars[5] = '.'
+        timerChars[6] = ('0'.code + ms / 100).toChar()
+        timerChars[7] = ('0'.code + (ms / 10) % 10).toChar()
+        timerChars[8] = ('0'.code + ms % 10).toChar()
+        latencyTimerView.setText(timerChars, 0, 9)
+    }
+
+    private fun syncLatencyTimerLoop() {
+        if (!::latencyTimerView.isInitialized) return
+        val shouldRun = commonObsSettings.showTimer && !isClosing && !isFinishing && !isDestroyed
+        latencyTimerView.visibility = if (commonObsSettings.showTimer) View.VISIBLE else View.GONE
+        if (shouldRun) {
+            updateLatencyTimerText()
+            if (!latencyTimerRunning) {
+                latencyTimerRunning = true
+                Choreographer.getInstance().postFrameCallback(latencyTimerFrameCallback)
+            }
+        } else {
+            stopLatencyTimerLoop()
+        }
+    }
+
+    private fun stopLatencyTimerLoop() {
+        latencyTimerRunning = false
+        try {
+            Choreographer.getInstance().removeFrameCallback(latencyTimerFrameCallback)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun cancelPendingTimers() {
         reconnectScheduled = false
         dualCountdownScheduled = false
         probeWaitScheduled = false
+        stopLatencyTimerLoop()
         cancelTrayAnimator()
         stopLiveStatsPolling()
         mainHandler.removeCallbacks(hideOverlayRunnable)
@@ -3288,12 +3371,14 @@ class PlayerActivity : Activity() {
         acquireWifiLock()
         lowerThirdWebView?.onResume()
         syncLiveStatsVisibilityAndPolling()
+        syncLatencyTimerLoop()
     }
 
     override fun onPause() {
         CrashGuard.setActiveActivity(null)
         releaseWifiLock()
         stopLiveStatsPolling()
+        stopLatencyTimerLoop()
         lowerThirdWebView?.onPause()
         if (isFinishing) {
             closeSessionOnce()

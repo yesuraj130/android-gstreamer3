@@ -37,7 +37,8 @@ import kotlin.math.sin
 data class CommonObsSettings(
     val obsWsHost: String = DEFAULT_OBS_WS_HOST,
     val obsWsPort: Int = DEFAULT_OBS_WS_PORT,
-    val obsWsPassword: String = ""
+    val obsWsPassword: String = "",
+    val showTimer: Boolean = false
 ) {
     companion object {
         const val DEFAULT_OBS_WS_HOST = "192.168.0.107"
@@ -77,6 +78,7 @@ object PlayerSettingsStore {
     private const val KEY_OBS_WS_HOST = "settings_obs_ws_host"
     private const val KEY_OBS_WS_PORT = "settings_obs_ws_port"
     private const val KEY_OBS_WS_PASSWORD = "settings_obs_ws_password"
+    private const val KEY_SHOW_TIMER = "settings_show_timer"
     private const val KEY_MIGRATED_LT_SLOT4_ONLY = "settings_migrated_lt_slot4_only_v1"
 
     private fun slotKey(slotIndex: Int, suffix: String): String {
@@ -106,10 +108,12 @@ object PlayerSettingsStore {
         val obsWsPort = prefs.getInt(KEY_OBS_WS_PORT, CommonObsSettings.DEFAULT_OBS_WS_PORT)
             .coerceIn(1, 65535)
         val obsWsPassword = prefs.getString(KEY_OBS_WS_PASSWORD, "").orEmpty()
+        val showTimer = prefs.getBoolean(KEY_SHOW_TIMER, false)
         return CommonObsSettings(
             obsWsHost = obsWsHost,
             obsWsPort = obsWsPort,
-            obsWsPassword = obsWsPassword
+            obsWsPassword = obsWsPassword,
+            showTimer = showTimer
         )
     }
 
@@ -123,6 +127,7 @@ object PlayerSettingsStore {
             .putString(KEY_OBS_WS_HOST, sanitized.obsWsHost)
             .putInt(KEY_OBS_WS_PORT, sanitized.obsWsPort)
             .putString(KEY_OBS_WS_PASSWORD, sanitized.obsWsPassword)
+            .putBoolean(KEY_SHOW_TIMER, sanitized.showTimer)
             .apply()
         return sanitized
     }
@@ -416,6 +421,22 @@ object PlayerSettingsDialog {
         )
         form.addView(obsPasswordInput)
 
+        form.addView(createSectionHeader(activity, "LATENCY TEST", density, topPad = pad))
+        val showTimerCheck = CheckBox(activity).apply {
+            text = "show timer"
+            isChecked = initial.showTimer
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            isFocusable = true
+            background = createMainInputBackground(density)
+            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        form.addView(showTimerCheck)
+
         val scrollView = ScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
@@ -441,7 +462,8 @@ object PlayerSettingsDialog {
                     CommonObsSettings(
                         obsWsHost = obsHostInput.text.toString(),
                         obsWsPort = parsedPort,
-                        obsWsPassword = obsPasswordInput.text.toString()
+                        obsWsPassword = obsPasswordInput.text.toString(),
+                        showTimer = showTimerCheck.isChecked
                     )
                 )
                 onSaved(updated)
