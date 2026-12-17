@@ -181,7 +181,7 @@ object CrashGuard {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                val exitInfos = am?.getHistoricalProcessExitInfo(context.packageName, savedPid, 1)
+                val exitInfos = am?.getHistoricalProcessExitReasons(context.packageName, savedPid, 1)
                 val info = exitInfos?.firstOrNull { it.pid == savedPid } ?: exitInfos?.firstOrNull()
                 if (info != null && info.pid == savedPid) {
                     when (info.reason) {
