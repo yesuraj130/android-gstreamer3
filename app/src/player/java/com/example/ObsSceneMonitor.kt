@@ -11,8 +11,10 @@ data class ObsSceneEvaluation(
     val sceneName: String,
     val hasMatchingRtsp: Boolean,
     val hasMatchingBrowserSource: Boolean,
+    val hasOtherEnabledSources: Boolean = false,
     val matchedRtspSourceName: String? = null,
-    val matchedBrowserSourceName: String? = null
+    val matchedBrowserSourceName: String? = null,
+    val firstOtherSourceName: String? = null
 )
 
 class ObsSceneMonitor(
@@ -272,6 +274,7 @@ class ObsSceneMonitor(
     private fun evaluateSceneAndNotify(sceneName: String, seq: Long) {
         var matchedRtspSource: String? = null
         var matchedBrowserSource: String? = null
+        var firstOtherSource: String? = null
         val visitedContainers = HashSet<String>()
 
         fun inspectContainer(containerName: String, isGroup: Boolean) {
@@ -314,42 +317,58 @@ class ObsSceneMonitor(
                             "GetInputSettings",
                             JSONObject().put("inputName", sourceName)
                         )
-                        if (!settingsRes.ok) continue
-                        val data = settingsRes.data ?: continue
-                        val inputKind = data.optString("inputKind", item.optString("inputKind", ""))
-                        val inputSettings = data.optJSONObject("inputSettings") ?: continue
+                        val data = if (settingsRes.ok) settingsRes.data else null
+                        val inputKind = data?.optString("inputKind", item.optString("inputKind", "")) ?: ""
+                        val inputSettings = data?.optJSONObject("inputSettings")
+                        if (inputSettings == null) {
+                            if (firstOtherSource == null) {
+                                firstOtherSource = sourceName
+                            }
+                            continue
+                        }
+
+                        var isMatchedRtsp = false
+                        var isMatchedBrowser = false
 
                         // Match ANY input that carries a GStreamer "pipeline" property
-                        if (matchedRtspSource == null &&
-                            targetRtspLocations.isNotEmpty() &&
-                            inputSettings.has("pipeline")
-                        ) {
+                        if (targetRtspLocations.isNotEmpty() && inputSettings.has("pipeline")) {
                             val gstPipeline = inputSettings.optString("pipeline", "")
                             val locs = extractPipelineLocations(gstPipeline)
                             for (loc in locs) {
                                 if (normalizeRtspLocation(loc) in targetRtspLocations) {
-                                    matchedRtspSource = sourceName
+                                    isMatchedRtsp = true
+                                    if (matchedRtspSource == null) {
+                                        matchedRtspSource = sourceName
+                                    }
                                     break
                                 }
                             }
                         }
 
                         // Match enabled browser_source whose normalized URL matches Lower Third URL
-                        if (matchedBrowserSource == null &&
+                        if (!isMatchedRtsp &&
                             targetBrowserUrl.isNotEmpty() &&
                             (inputKind == "browser_source" || inputKind.contains("browser", ignoreCase = true)) &&
                             inputSettings.has("url")
                         ) {
                             val browserUrl = inputSettings.optString("url", "")
                             if (normalizeBrowserUrl(browserUrl) == targetBrowserUrl) {
-                                matchedBrowserSource = sourceName
+                                isMatchedBrowser = true
+                                if (matchedBrowserSource == null) {
+                                    matchedBrowserSource = sourceName
+                                }
                             }
                         }
-                    }
-                }
 
-                if (matchedRtspSource != null && matchedBrowserSource != null) {
-                    return
+                        if (!isMatchedRtsp && !isMatchedBrowser && firstOtherSource == null) {
+                            firstOtherSource = sourceName
+                        }
+                    }
+                    else -> {
+                        if (firstOtherSource == null) {
+                            firstOtherSource = sourceName
+                        }
+                    }
                 }
             }
         }
@@ -362,8 +381,10 @@ class ObsSceneMonitor(
             sceneName = sceneName,
             hasMatchingRtsp = matchedRtspSource != null,
             hasMatchingBrowserSource = matchedBrowserSource != null,
+            hasOtherEnabledSources = firstOtherSource != null,
             matchedRtspSourceName = matchedRtspSource,
-            matchedBrowserSourceName = matchedBrowserSource
+            matchedBrowserSourceName = matchedBrowserSource,
+            firstOtherSourceName = firstOtherSource
         )
         listener.onEvaluation(evaluation)
     }

@@ -1588,7 +1588,11 @@ class PlayerActivity : Activity() {
     private fun preferredIsAlt(): Boolean {
         if (!isWsAutoEnabled()) return usingAltPipeline
         val eval = if (obsWsConnected) lastObsEvaluation else null
-        return if (eval != null) !eval.hasMatchingRtsp else true
+        return if (eval != null) {
+            !(eval.hasMatchingRtsp && !eval.hasOtherEnabledSources)
+        } else {
+            true
+        }
     }
 
     private fun hasLowerThirdUrl(): Boolean {
@@ -1673,10 +1677,12 @@ class PlayerActivity : Activity() {
                         if (prev == null ||
                             prev.sceneName != evaluation.sceneName ||
                             prev.hasMatchingRtsp != evaluation.hasMatchingRtsp ||
-                            prev.hasMatchingBrowserSource != evaluation.hasMatchingBrowserSource
+                            prev.hasMatchingBrowserSource != evaluation.hasMatchingBrowserSource ||
+                            prev.hasOtherEnabledSources != evaluation.hasOtherEnabledSources
                         ) {
+                            val otherPart = evaluation.firstOtherSourceName?.let { " | other=$it" } ?: ""
                             appendLogLine(
-                                "[OBS-MON] '${evaluation.sceneName}': rtsp=${evaluation.matchedRtspSourceName ?: "no"} | lt=${evaluation.matchedBrowserSourceName ?: "no"}"
+                                "[OBS-MON] '${evaluation.sceneName}': rtsp=${evaluation.matchedRtspSourceName ?: "no"} | lt=${evaluation.matchedBrowserSourceName ?: "no"}$otherPart"
                             )
                         }
                         applyAutoPreference()
