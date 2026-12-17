@@ -37,12 +37,13 @@ import kotlin.math.sin
 data class CommonObsSettings(
     val obsWsHost: String = DEFAULT_OBS_WS_HOST,
     val obsWsPort: Int = DEFAULT_OBS_WS_PORT,
-    val obsWsPassword: String = "",
-    val showTimer: Boolean = false
+    val obsWsPassword: String = DEFAULT_OBS_WS_PASSWORD,
+    val showTimer: Boolean = true
 ) {
     companion object {
         const val DEFAULT_OBS_WS_HOST = "192.168.0.107"
         const val DEFAULT_OBS_WS_PORT = 4455
+        const val DEFAULT_OBS_WS_PASSWORD = "Motcham@1"
     }
 }
 
@@ -59,6 +60,7 @@ data class SlotSettings(
 ) {
     companion object {
         const val DEFAULT_LOWER_THIRD_URL = "https://verseviewserver.onrender.com/obs/2"
+        const val SLOT1_LOWER_THIRD_URL = "http://192.168.0.107:50050/obs/2"
         const val DEFAULT_LT_HEIGHT_PERCENT = 35
         const val MIN_LT_HEIGHT_PERCENT = 15
         const val MAX_LT_HEIGHT_PERCENT = 100
@@ -80,35 +82,62 @@ object PlayerSettingsStore {
     private const val KEY_OBS_WS_PASSWORD = "settings_obs_ws_password"
     private const val KEY_SHOW_TIMER = "settings_show_timer"
     private const val KEY_MIGRATED_LT_SLOT4_ONLY = "settings_migrated_lt_slot4_only_v1"
+    private const val KEY_MIGRATED_SLOT1_OBS_TIMER_V1 = "settings_migrated_slot1_obs_timer_v1"
 
     private fun slotKey(slotIndex: Int, suffix: String): String {
         val safeSlot = slotIndex.coerceAtLeast(0)
         return "settings_slot_${safeSlot}_$suffix"
     }
 
+    private fun slot2DefaultPipeline(prefs: android.content.SharedPreferences): String {
+        val savedSlot2 = prefs.getString("pipeline_1", null)?.trim()
+        return if (!savedSlot2.isNullOrEmpty()) savedSlot2 else MainActivity.DEFAULT_PIPELINES[1]
+    }
+
     private fun ensureLtMigrated(prefs: android.content.SharedPreferences) {
-        if (prefs.getBoolean(KEY_MIGRATED_LT_SLOT4_ONLY, false)) return
-        val editor = prefs.edit().putBoolean(KEY_MIGRATED_LT_SLOT4_ONLY, true)
-        for (i in 0 until 5) {
-            if (i == 3) continue
-            val key = slotKey(i, "lt_url")
-            val existing = prefs.getString(key, null)?.trim()
-            if (existing == SlotSettings.DEFAULT_LOWER_THIRD_URL) {
-                editor.putString(key, "")
+        if (!prefs.getBoolean(KEY_MIGRATED_LT_SLOT4_ONLY, false)) {
+            val editor = prefs.edit().putBoolean(KEY_MIGRATED_LT_SLOT4_ONLY, true)
+            for (i in 0 until 5) {
+                if (i == 3) continue
+                val key = slotKey(i, "lt_url")
+                val existing = prefs.getString(key, null)?.trim()
+                if (existing == SlotSettings.DEFAULT_LOWER_THIRD_URL) {
+                    editor.putString(key, "")
+                }
             }
+            editor.apply()
         }
-        editor.apply()
+
+        if (!prefs.getBoolean(KEY_MIGRATED_SLOT1_OBS_TIMER_V1, false)) {
+            val editor = prefs.edit().putBoolean(KEY_MIGRATED_SLOT1_OBS_TIMER_V1, true)
+            if (prefs.getString(KEY_OBS_WS_PASSWORD, null).isNullOrBlank()) {
+                editor.putString(KEY_OBS_WS_PASSWORD, CommonObsSettings.DEFAULT_OBS_WS_PASSWORD)
+            }
+            editor.putBoolean(KEY_SHOW_TIMER, true)
+            if (prefs.getString(slotKey(0, "obs_pipeline"), null).isNullOrBlank()) {
+                editor.putString(slotKey(0, "obs_pipeline"), slot2DefaultPipeline(prefs))
+            }
+            if (prefs.getString(slotKey(0, "lt_url"), null).isNullOrBlank()) {
+                editor.putString(slotKey(0, "lt_url"), SlotSettings.SLOT1_LOWER_THIRD_URL)
+            }
+            editor.apply()
+        }
     }
 
     fun loadCommonObs(context: Context): CommonObsSettings {
         val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        ensureLtMigrated(prefs)
         val obsWsHost = prefs.getString(KEY_OBS_WS_HOST, CommonObsSettings.DEFAULT_OBS_WS_HOST)
             ?.trim()
             .orEmpty()
         val obsWsPort = prefs.getInt(KEY_OBS_WS_PORT, CommonObsSettings.DEFAULT_OBS_WS_PORT)
             .coerceIn(1, 65535)
-        val obsWsPassword = prefs.getString(KEY_OBS_WS_PASSWORD, "").orEmpty()
-        val showTimer = prefs.getBoolean(KEY_SHOW_TIMER, false)
+        val obsWsPassword = if (prefs.contains(KEY_OBS_WS_PASSWORD)) {
+            prefs.getString(KEY_OBS_WS_PASSWORD, "").orEmpty()
+        } else {
+            CommonObsSettings.DEFAULT_OBS_WS_PASSWORD
+        }
+        val showTimer = prefs.getBoolean(KEY_SHOW_TIMER, true)
         return CommonObsSettings(
             obsWsHost = obsWsHost,
             obsWsPort = obsWsPort,
@@ -139,6 +168,8 @@ object PlayerSettingsStore {
         val url = cleanSingleLine(
             if (prefs.contains(ltUrlKey)) {
                 prefs.getString(ltUrlKey, "").orEmpty()
+            } else if (slotIndex == 0) {
+                SlotSettings.SLOT1_LOWER_THIRD_URL
             } else if (slotIndex == 3) {
                 SlotSettings.DEFAULT_LOWER_THIRD_URL
             } else {
@@ -154,6 +185,8 @@ object PlayerSettingsStore {
         val obsPipeline = cleanSingleLine(
             if (prefs.contains(obsPipelineKey)) {
                 prefs.getString(obsPipelineKey, "").orEmpty()
+            } else if (slotIndex == 0) {
+                slot2DefaultPipeline(prefs)
             } else if (slotIndex == 3) {
                 MainActivity.DEFAULT_PIPELINES[4]
             } else {

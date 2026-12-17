@@ -748,20 +748,20 @@ class PlayerActivity : Activity() {
 
             latencyTimerView = TextView(this).apply {
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                textSize = 18f
+                textSize = 54f
                 setTextColor(Color.WHITE)
                 setBackgroundColor(Color.BLACK)
-                setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
+                setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
                 isFocusable = false
                 isClickable = false
                 visibility = if (commonObsSettings.showTimer) View.VISIBLE else View.GONE
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.START
+                    Gravity.BOTTOM or Gravity.END
                 ).apply {
-                    marginStart = (4 * density).toInt()
-                    topMargin = (4 * density).toInt()
+                    marginEnd = (4 * density).toInt()
+                    bottomMargin = (4 * density).toInt()
                 }
             }
             updateLatencyTimerText()
@@ -788,7 +788,10 @@ class PlayerActivity : Activity() {
                         baseHeaderPadV
                     )
                     val lp = latencyTimerView.layoutParams as FrameLayout.LayoutParams
-                    lp.topMargin = topCutoutInset + (4 * density).toInt()
+                    val bottomCutout = insets.displayCutout?.safeInsetBottom ?: 0
+                    val rightCutout = insets.displayCutout?.safeInsetRight ?: 0
+                    lp.bottomMargin = bottomCutout + (4 * density).toInt()
+                    lp.marginEnd = rightCutout + (4 * density).toInt()
                     latencyTimerView.layoutParams = lp
                     insets
                 }
