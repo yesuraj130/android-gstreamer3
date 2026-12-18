@@ -49,8 +49,9 @@ class ObsWebSocketClient(
         private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
 
         // OBS WebSocket v5 EventSubscription bitmask:
-        // General (1) | Scenes (4) | Inputs (8) | Transitions (16) | SceneItems (128) = 157
-        private const val EVENT_SUBSCRIPTIONS = (1 shl 0) or (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 7)
+        // General (1) | Scenes (4) | Inputs (8) | Transitions (16) | SceneItems (128) | Ui (1024) = 1181
+        private const val EVENT_SUBSCRIPTIONS =
+            (1 shl 0) or (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 7) or (1 shl 10)
     }
 
     private val useTls: Boolean

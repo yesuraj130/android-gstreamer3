@@ -77,7 +77,7 @@ class PlayerActivity : Activity() {
         private const val PROBE_MAX_INTERVAL_MS = 10_000L
         private const val PROBE_TIMEOUT_MS = 5_000L
         private const val DUAL_PROBE_TIMEOUT_MS = 5_000L
-        private const val OBS_RAPID_SWITCH_WINDOW_MS = 120_000L
+        private const val OBS_RAPID_SWITCH_WINDOW_MS = 3_000L
         private const val OBS_RAPID_SWITCH_THRESHOLD = 3
         private const val OBS_RAPID_SWITCH_DEBOUNCE_MS = 300L
         private const val MAX_LOG_LINES = 400
@@ -2108,7 +2108,7 @@ class PlayerActivity : Activity() {
                     mainHandler.postDelayed(obsSwitchDebounceRunnable, OBS_RAPID_SWITCH_DEBOUNCE_MS)
                     if (!alreadyScheduled) {
                         appendLogLine(
-                            "[OBS-MON] Rapid switching (${recentObsSwitchTimestamps.size}/2m) -> debouncing ${OBS_RAPID_SWITCH_DEBOUNCE_MS}ms"
+                            "[OBS-MON] Rapid switching (${recentObsSwitchTimestamps.size}/3s) -> debouncing ${OBS_RAPID_SWITCH_DEBOUNCE_MS}ms"
                         )
                     }
                     return
