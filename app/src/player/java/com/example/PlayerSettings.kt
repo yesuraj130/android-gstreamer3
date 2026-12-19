@@ -38,12 +38,12 @@ data class CommonObsSettings(
     val obsWsHost: String = DEFAULT_OBS_WS_HOST,
     val obsWsPort: Int = DEFAULT_OBS_WS_PORT,
     val obsWsPassword: String = DEFAULT_OBS_WS_PASSWORD,
-    val showTimer: Boolean = true
+    val showTimer: Boolean = false
 ) {
     companion object {
         const val DEFAULT_OBS_WS_HOST = "192.168.0.107"
         const val DEFAULT_OBS_WS_PORT = 4455
-        const val DEFAULT_OBS_WS_PASSWORD = "Motcham@1"
+        const val DEFAULT_OBS_WS_PASSWORD = ""
     }
 }
 
@@ -83,6 +83,7 @@ object PlayerSettingsStore {
     private const val KEY_SHOW_TIMER = "settings_show_timer"
     private const val KEY_MIGRATED_LT_SLOT4_ONLY = "settings_migrated_lt_slot4_only_v1"
     private const val KEY_MIGRATED_SLOT1_OBS_TIMER_V1 = "settings_migrated_slot1_obs_timer_v1"
+    private const val KEY_MIGRATED_REGULAR_DISPLAY_V1 = "settings_migrated_regular_display_v1"
 
     private fun slotKey(slotIndex: Int, suffix: String): String {
         val safeSlot = slotIndex.coerceAtLeast(0)
@@ -110,15 +111,22 @@ object PlayerSettingsStore {
 
         if (!prefs.getBoolean(KEY_MIGRATED_SLOT1_OBS_TIMER_V1, false)) {
             val editor = prefs.edit().putBoolean(KEY_MIGRATED_SLOT1_OBS_TIMER_V1, true)
-            if (prefs.getString(KEY_OBS_WS_PASSWORD, null).isNullOrBlank()) {
-                editor.putString(KEY_OBS_WS_PASSWORD, CommonObsSettings.DEFAULT_OBS_WS_PASSWORD)
-            }
-            editor.putBoolean(KEY_SHOW_TIMER, true)
             if (prefs.getString(slotKey(0, "obs_pipeline"), null).isNullOrBlank()) {
                 editor.putString(slotKey(0, "obs_pipeline"), slot2DefaultPipeline(prefs))
             }
             if (prefs.getString(slotKey(0, "lt_url"), null).isNullOrBlank()) {
                 editor.putString(slotKey(0, "lt_url"), SlotSettings.SLOT1_LOWER_THIRD_URL)
+            }
+            editor.apply()
+        }
+
+        if (!prefs.getBoolean(KEY_MIGRATED_REGULAR_DISPLAY_V1, false)) {
+            val editor = prefs.edit()
+                .putBoolean(KEY_MIGRATED_REGULAR_DISPLAY_V1, true)
+                .putBoolean(KEY_SHOW_TIMER, false)
+                .putString(KEY_OBS_WS_PASSWORD, "")
+            for (i in 0 until 5) {
+                editor.putBoolean(slotKey(i, "obs_ws_enabled"), false)
             }
             editor.apply()
         }
@@ -137,7 +145,7 @@ object PlayerSettingsStore {
         } else {
             CommonObsSettings.DEFAULT_OBS_WS_PASSWORD
         }
-        val showTimer = prefs.getBoolean(KEY_SHOW_TIMER, true)
+        val showTimer = prefs.getBoolean(KEY_SHOW_TIMER, false)
         return CommonObsSettings(
             obsWsHost = obsWsHost,
             obsWsPort = obsWsPort,
