@@ -52,6 +52,8 @@ class BootReceiver : BroadcastReceiver() {
         try {
             val prefs = appCtx.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(MainActivity.KEY_AUTO_START_ON_BOOT, false)) {
+                Log.i(TAG, "Auto-start skipped: disabled ($action)")
+                saveBootStatus(appCtx, "skipped (toggle off)")
                 return
             }
 
@@ -59,6 +61,7 @@ class BootReceiver : BroadcastReceiver() {
             val now = SystemClock.elapsedRealtime()
             val prev = lastLaunchElapsedMs.get()
             if (prev > 0L && (now - prev) < DUPLICATE_WINDOW_MS) {
+                Log.i(TAG, "Auto-start skipped: duplicate ($action)")
                 return
             }
             if (!lastLaunchElapsedMs.compareAndSet(prev, now)) {
@@ -76,9 +79,9 @@ class BootReceiver : BroadcastReceiver() {
 
             Log.i(TAG, "Auto-starting Gstreamer Player on boot ($action)")
 
-            // On Android 14/15+, holding SYSTEM_ALERT_WINDOW alone is not enough for BAL:
-            // briefly attaching a visible 1x1 TYPE_APPLICATION_OVERLAY window satisfies the visible-window check.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && Settings.canDrawOverlays(appCtx)) {
+            // On Android 10+, briefly attaching a visible 1x1 TYPE_APPLICATION_OVERLAY window satisfies
+            // visible-window BAL checks (needed on Android 14/15+ and helpful on stricter OEM Android 10-13 ROMs).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && Settings.canDrawOverlays(appCtx)) {
                 launchWithBriefOverlay(appCtx, launchIntent)
             } else {
                 appCtx.startActivity(launchIntent)

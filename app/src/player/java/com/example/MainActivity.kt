@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -258,10 +259,12 @@ class MainActivity : Activity() {
                 1f
             )
             setOnCheckedChangeListener { _, isChecked ->
-                prefs.edit().putBoolean(KEY_AUTO_START_ON_BOOT, isChecked).apply()
+                prefs.edit().putBoolean(KEY_AUTO_START_ON_BOOT, isChecked).commit()
                 updateAutoStartLabel(this, isChecked)
                 if (isChecked) {
-                    ensureOverlayPermissionIfNeeded()
+                    if (!ensureOverlayPermissionIfNeeded()) {
+                        ensureBatteryOptimizationIfNeeded()
+                    }
                 }
             }
         }
@@ -487,10 +490,17 @@ class MainActivity : Activity() {
             checkBox.text = "Auto-start on TV boot"
             return
         }
-        val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(this)) {
-            "Auto-start on TV boot (Needs 'Display over other apps' permission)"
-        } else {
-            "Auto-start on TV boot (Ready)"
+        val needsOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(this)
+        val needsBatteryOptOff = !isIgnoringBatteryOptimizations()
+        val base = when {
+            needsOverlay && needsBatteryOptOff ->
+                "Auto-start on TV boot (Needs overlay & Energy/Battery optimization OFF)"
+            needsOverlay ->
+                "Auto-start on TV boot (Needs 'Display over other apps' permission)"
+            needsBatteryOptOff ->
+                "Auto-start on TV boot (Turn OFF Energy/Battery optimization)"
+            else ->
+                "Auto-start on TV boot (Ready)"
         }
         val lastBoot = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_LAST_BOOT_STATUS, null)
@@ -498,9 +508,18 @@ class MainActivity : Activity() {
         checkBox.text = if (!lastBoot.isNullOrEmpty()) "$base | $lastBoot" else base
     }
 
-    private fun ensureOverlayPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        if (Settings.canDrawOverlays(this)) return
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun ensureOverlayPermissionIfNeeded(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        if (Settings.canDrawOverlays(this)) return false
 
         try {
             val intent = Intent(
@@ -509,7 +528,7 @@ class MainActivity : Activity() {
             )
             if (intent.resolveActivity(packageManager) != null) {
                 startActivity(intent)
-                return
+                return true
             }
         } catch (_: Throwable) {
         }
@@ -521,6 +540,25 @@ class MainActivity : Activity() {
                 "Open TV Settings -> Apps -> Special app access -> Display over other apps -> enable Gstreamer Player.\n\n" +
                 "If your TV hides that menu, grant it once via ADB:\n" +
                 "adb shell appops set $packageName SYSTEM_ALERT_WINDOW allow"
+        )
+        return true
+    }
+
+    private fun ensureBatteryOptimizationIfNeeded() {
+        if (isIgnoringBatteryOptimizations()) return
+
+        try {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            startActivity(intent)
+            return
+        } catch (_: Throwable) {
+        }
+
+        CrashGuard.showErrorDialog(
+            this,
+            "Disable Energy/Battery Optimization",
+            "Turn OFF Energy/Battery optimization so the TV allows auto-start on boot.\n\n" +
+                "Open TV Settings -> Apps -> Special app access -> Energy/Battery optimization -> set Gstreamer Player to Don't optimize."
         )
     }
 
